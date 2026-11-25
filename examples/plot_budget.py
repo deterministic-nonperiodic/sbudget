@@ -8,8 +8,9 @@ What the script does, and why:
   - time mean first (the terms are linear in the co-spectra, so averaging them is exact);
   - layer integrals: with a density profile (--density), the integral of rho_bar times each term
     over the layer, in W m-2; the vertical flux terms are drawn as d_z F + J, whose density-
-    weighted integral is the net flux through the top and bottom of the layer (exactly for HKE;
-    for the pressure and APE fluxes up to the variation of theta_bar or gamma). Without a density
+    weighted integral approaches the net boundary flux for HKE in the continuum limit;
+    full-level trapezoidal quadrature need not telescope exactly. Pressure and APE
+    also retain the variation of theta_bar or gamma. Without a density
     profile: the layer mean per unit mass, in W kg-1;
   - k = 0: the cumulative output stops at the lowest wavenumber and leaves out the domain-mean
     mode. Interior transfers (pi_*) and lateral fluxes (lf_*) get one more point at the left edge
