@@ -574,6 +574,8 @@ def scale_increments(
     verbose = kwargs.get("verbose", False)
     min_shifts = kwargs.get("min_valid_shifts", 1)
     res_factor = kwargs.get("resolution_factor", 1)
+    if not np.isfinite(res_factor) or res_factor < 1:
+        raise ValueError("resolution_factor must be finite and >= 1 to cover kernel support")
 
     # Validation & Grid Metrics
     if not isinstance(x_coord, xr.DataArray) or x_coord.ndim != 1:

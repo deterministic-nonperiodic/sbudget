@@ -2553,7 +2553,8 @@ def test_filter_scales_preserved_and_support_validated():
     assert np.all(used[(radius > 0) & (radius < 16000.)])
     for kwargs in ({"scales": [8000., 20000.]}, {"scales": [8000.], "max_r": 15000.},
                    {"scales": [100.]}, {"scales": [np.nan]},
-                   {"scales": [8000.], "min_valid_shifts": 5}):
+                   {"scales": [8000.], "min_valid_shifts": 5},
+                   {"scales": [8000.], "resolution_factor": 0.5}):
         try:
             scale_increments(x, y, **kwargs)
         except ValueError:
