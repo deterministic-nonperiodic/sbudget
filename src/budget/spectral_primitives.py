@@ -581,7 +581,8 @@ def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include
     dy : float
         Physical spacing along y (meters)
     nyquist : bool
-        Whether to explicitly cut off at the Nyquist wavenumber.
+        Whether to retain only radii <= pi / max(dx, dy), including the circle.
+        False retains all radii through the Fourier-grid corners.
     nx : int, optional
         Physical size along x. nx_fft = nx // 2 + 1 holds for nx and nx + 1 alike (odd nx); without
         it, nx = 2 (nx_fft - 1) is assumed, which shifts every kx of an odd grid by nx / (nx - 1).
@@ -636,6 +637,11 @@ def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include
 
     # 2-D bin index array
     bin_idx2d = np.digitize(kh_grid, edges, right=False) - 1
+    if nyquist:
+        # Shell edges may extend past the cutoff to preserve the legacy centers.
+        # Enforce the circle independently; allow only roundoff at its boundary.
+        cutoff_tol = 8.0 * np.finfo(kh_grid.dtype).eps * nyq
+        bin_idx2d[kh_grid > nyq + cutoff_tol] = -1
     bin_idx2d[ny // 2, 0] = -1
 
     if include_dc:
