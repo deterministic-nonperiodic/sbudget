@@ -11,7 +11,7 @@ from .cf_coords import get_spatial_dims
 from .constants import earth_radius, epsilon
 from .grid_utils import resolve_periodic_axes, scale_increments
 from .memory_manager import CacheManager, ensure_optimal_chunking, get_current_worker_count
-from .numeric_tools import horizontal_divergence, mark_periodic, vertical_derivative
+from .numeric_tools import horizontal_divergence, mark_periodic, vertical_derivative, mark_horizontal_derivative
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1295,6 +1295,13 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         periodic = [d for d, key in ((y_d, "y_coord_boundary"), (x_d, "x_coord_boundary"))
                     if kwargs.get(key, "reflect") in ("periodic", "wrap")]
     wind = mark_periodic(wind.copy(), periodic)
+    derivative_scheme = kwargs.get("horizontal_derivative", "fd2")
+    wind = mark_horizontal_derivative(wind, derivative_scheme)
+    # A requested derivative change must not silently reuse model/FD2 divergence.
+    if derivative_scheme != "fd2":
+        if kwargs.get("divergence") is not None:
+            raise ValueError("compact6 computes divergence consistently; omit supplied divergence")
+        wind = wind.drop_vars([v for v in ("divergence", "vorticity") if v in wind])
     for name in ("divergence", "dzu", "dzv", "dzw"):
         if isinstance(kwargs.get(name), xr.DataArray):
             kwargs[name] = mark_periodic(kwargs[name].sel({y_d: wind[y_d], x_d: wind[x_d]}),
@@ -1505,4 +1512,5 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     # Transpose to have 'scale' as the last dimension
     energy_transfer_rate = energy_transfer_rate.transpose(..., "scale")
 
+    energy_transfer_rate.attrs["horizontal_derivative"] = derivative_scheme
     return energy_transfer_rate

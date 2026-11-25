@@ -8,7 +8,7 @@ from .constants import cp, Omega, epsilon, g
 from .memory_manager import ensure_optimal_chunking
 from .numeric_tools import domain_mean, stack_vector, rotate_vector
 from .numeric_tools import horizontal_advection, horizontal_gradient, skew_symmetric_advection
-from .numeric_tools import mark_periodic
+from .numeric_tools import mark_periodic, mark_horizontal_derivative
 from .grid_utils import resolve_periodic_axes
 from .numeric_tools import horizontal_divergence, relative_vorticity
 from .spectral_primitives import horizontal_wavenumber_magnitude, isotropize, dc_component
@@ -841,6 +841,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     for d, (ratio, status) in report.items():
         print(f"[budget] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     ds = mark_periodic(ds.copy(), periodic)
+    derivative_scheme = getattr(cfg.compute, "horizontal_derivative", "fd2")
+    ds = mark_horizontal_derivative(ds, derivative_scheme)
 
     # Get wind field, variable names are normalized to logical names.
     u = ds["u"]
@@ -880,8 +882,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     divergence = ds.get("divergence", None)
     vorticity = ds.get("vorticity", None)
 
-    # Divergence and vorticity. Compute if any is absent for numerical consistency.
-    if divergence is None or vorticity is None:
+    # Recompute with the chosen operator instead of mixing stored derivatives.
+    if derivative_scheme != "fd2" or divergence is None or vorticity is None:
         divergence = horizontal_divergence(u, v)
         vorticity = relative_vorticity(u, v)
 
@@ -1098,6 +1100,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         "nyquist_cutoff": int(nyquist_cutoff),
         "include_k0": int(include_k0),
         "transfer_form": str(transfer_mode),
+        "horizontal_derivative": derivative_scheme,
+        "horizontal_derivative_boundary": "cyclic or explicit sixth-order ends" if derivative_scheme == "compact6" else "second-order",
         "periodic_axes": ",".join(sorted(periodic)) or "none",
         "spectral_detrend": str(SPECTRAL_CFG["detrend"]["type"]),
         "spectral_taper": int(bool(SPECTRAL_CFG["taper"]["enabled"])),

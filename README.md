@@ -516,3 +516,27 @@ range now raise `ValueError`; they are not clipped, silently omitted, or replace
 a radial-bin center. Radial filtering must retain every nonzero lattice shift inside
 the kernel support. Omit `scales` to generate supported scales automatically. Periodic
 Cartesian extents include the closing grid cell.
+
+### Optional compact sixth-order horizontal derivatives
+
+Set `compute.horizontal_derivative: compact6` in YAML or pass
+`--horizontal-derivative compact6` to use the Lele sixth-order compact first derivative
+in both spectral and physical transfer calculations. `fd2` remains the default.
+The direct physical API accepts `horizontal_derivative="compact6"`; low-level
+spectral functions use coordinates marked by `mark_horizontal_derivative(ds, "compact6")`.
+
+Compact6 requires uniform horizontal axes with at least seven points. Periodic axes
+use a cyclic tridiagonal solve; bounded axes use sixth-order seven-point explicit
+closures at their first/last two nodes and the compact interior solve. The bounded
+operator is not claimed to satisfy summation by parts. Vertical and Lorenz-staggered
+operators remain unchanged. Geographic metric factors still apply after coordinate
+differentiation. Full lines are required for each solve; Dask temporarily rechunks
+the differentiated axis and restores its chunk layout. The cached LAPACK band
+factorization handles multiple lines together.
+
+Selecting compact6 recomputes horizontal divergence and vorticity from velocity;
+stored model/FD2 derivatives are not reused. The physical API rejects an explicitly
+supplied divergence with compact6. Results record `horizontal_derivative` in metadata.
+This improves the smooth periodic convergence benchmark but does not establish an
+exact product rule or equality between reflected filtering and periodic convolution.
+It has not been made the default for historical manuscript comparisons.

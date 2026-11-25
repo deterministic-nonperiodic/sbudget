@@ -294,7 +294,7 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
     with open(tmp / "config.yaml", "w") as fh:
         yaml.safe_dump(config, fh)
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--transfer-form", "conservative",
-          "--periodic-axes", "x,y"])
+          "--periodic-axes", "x,y", "--horizontal-derivative", "compact6"])
     out = xr.open_dataset(tmp / "out.nc")
     for k in ("pi_nke", "pi_vke", "pi_ape"):
         pi = _interior(out[k].sortby("z"))
@@ -302,7 +302,8 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
         print(f"  CLI {k}: max_z |Pi(k_min)| / max|Pi| = {err:.1e}")
         assert err < 1e-3, (k, err)     # float32 storage: theta' ~ 1 K on 250 K
     expected = {"cumulative": 1, "nyquist_cutoff": 1, "include_k0": 0,
-                "transfer_form": "conservative", "periodic_axes": "x,y"}
+                "transfer_form": "conservative", "periodic_axes": "x,y",
+                "horizontal_derivative": "compact6"}
     assert all(out.attrs.get(k) == v for k, v in expected.items()), out.attrs
     # the binning flags reach the computation
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--periodic-axes", "x,y",
@@ -2106,11 +2107,11 @@ def test_compute_cli_generalized_transfer(tmp_path=None):
     with open(tmp / "config.yaml", "w") as fh:
         yaml.safe_dump(config, fh)
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--vertical-advection",
-          "--perturbation", "--increment-components", "u,v"])
+          "--perturbation", "--increment-components", "u,v", "--horizontal-derivative", "compact6"])
     out = xr.open_dataset(tmp / "out.nc")
 
     kw = dict(scales=np.array(scales), divergence_correction=True, vertical_advection=True,
-              increment_components=("u", "v"), allow_rechunk=False)
+              increment_components=("u", "v"), allow_rechunk=False, horizontal_derivative="compact6")
     full = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw).sel(z=levels)
     selected = inter_scale_kinetic_energy_transfer(ds.sel(z=levels), perturbation=True, **kw)
     ground = inter_scale_kinetic_energy_transfer(ds, **kw).sel(z=levels)
@@ -2563,6 +2564,96 @@ def test_filter_scales_preserved_and_support_validated():
     assert np.all(2 * automatic.scale.values <= automatic.attrs["filter_support_radius"])
 
 
+def test_compact6_accuracy_boundaries_and_chunks():
+    from budget.numeric_tools import _compact6_numpy, _coordinate_derivative, mark_horizontal_derivative
+    for periodic in (False, True):
+        errors = []
+        for n in (33, 65):
+            x = np.linspace(0, 1, n, endpoint=not periodic)
+            exact = 2*np.pi*np.cos(2*np.pi*x)
+            got = _compact6_numpy(np.sin(2*np.pi*x), x[1]-x[0], periodic)
+            errors.append(np.max(np.abs(got-exact)))
+        assert errors[0]/errors[1] > 40, (periodic, errors)
+    x = np.linspace(-1, 1, 21)
+    assert np.max(np.abs(_compact6_numpy(x**6, x[1]-x[0], False)-6*x**5)) < 1e-10
+    rng = np.random.default_rng(42)
+    for n in (31, 32):
+        f, g = rng.normal(size=(2, n))
+        df, dg = _compact6_numpy(np.stack([f, g]), .1, True)
+        assert abs(f@dg+df@g) < 1e-11
+        theta = 2*np.pi*3*np.arange(n)/n
+        symbol = ((14/9)*np.sin(2*np.pi*3/n)+(1/18)*np.sin(4*np.pi*3/n))/(.1*(1+(2/3)*np.cos(2*np.pi*3/n)))
+        assert np.allclose(_compact6_numpy(np.sin(theta), .1, True),symbol*np.cos(theta),atol=1e-12)
+    x = np.arange(32)*.1
+    ds = _as_dataset(np.sin(x)[None,:]*np.ones((32,1)),np.zeros((32,32)),x)
+    original = ds.x.attrs.copy()
+    ds6 = mark_horizontal_derivative(ds,"compact6")
+    assert ds.x.attrs == original
+    eager = _coordinate_derivative(ds6.u,"x")
+    lazy = _coordinate_derivative(ds6.u.chunk({'x':5,'y':7}),"x")
+    assert lazy.chunksizes['x'] == ds6.u.chunk({'x':5}).chunksizes['x']
+    assert np.allclose(eager,lazy.compute(),atol=1e-12)
+    for bad in (ds.isel(x=slice(0,6)),ds.assign_coords(x=x+np.linspace(0,.1,32)**2)):
+        try: mark_horizontal_derivative(bad,"compact6")
+        except ValueError: pass
+        else: raise AssertionError('compact6 accepted unsupported grid')
+
+
+def test_compact6_conservation_and_transfer_accuracy():
+    from budget.numeric_tools import mark_horizontal_derivative, mark_periodic
+    for periodic in (False, True):
+        fields = _lateral_case(periodic=periodic)
+        u,v,w,th,exner,dx = fields
+        ds = mark_horizontal_derivative(xr.Dataset(dict(u=u,v=v,w=w,th=th,exner=exner)),"compact6")
+        with _Spectral(False,None):
+            total,lateral = _lateral_terms(ds.u,ds.v,ds.w,ds.th,ds.exner,True)
+        for name in ('HKE','VKE','APE'):
+            interior = total[name]-lateral[name]
+            residual = np.abs(interior.sum(('kx','ky'))).max()
+            assert float(residual) < 1e-11*float(np.abs(interior).sum(('kx','ky')).max()), (periodic,name)
+    n,L,ell=64,64000.,8000.
+    x=np.arange(n)*L/n
+    phase=4*np.pi*np.meshgrid(x,x)[0]/L
+    ds=_as_dataset(4+1.3*np.cos(phase)+.8*np.cos(2*phase+.9),np.zeros((n,n)),x)
+    ds['w']=xr.zeros_like(ds.u)
+    ds=mark_periodic(ds,['x','y'])
+    response=_lattice_filter_response(n,L/n,ell)
+    weights=1-np.fft.fftshift(response,axes=0)[:,:n//2+1]
+    errors=[]
+    for scheme in ('fd2','compact6'):
+        field=mark_horizontal_derivative(ds,scheme)
+        spectral=float((nonlinear_hke_transfer_flux(field.u,field.v,field.w,conservative=True)*weights).isel(z=1).sum())
+        out=inter_scale_kinetic_energy_transfer(ds,scales=[ell],horizontal_derivative=scheme,
+                x_coord_boundary='periodic',y_coord_boundary='periodic',allow_rechunk=False,divergence_correction=True)
+        physical=float(out.energy_transfer_generalized.isel(z=1,scale=0).mean())
+        errors.append(abs((physical-spectral)/spectral))
+        assert out.attrs['horizontal_derivative']==scheme
+    assert errors[1]<2e-5 and errors[1]<errors[0]/1000,errors
+    print('  FD2 / compact6 transfer discrepancies:',errors)
+
+
+def test_compact6_budget_configuration():
+    from types import SimpleNamespace
+    from budget.budget import compute_budget
+    from budget.config import ComputeConfig
+    # Exercise the full spectral path and ignore stale input derivatives.
+    u,v,w,th,dx=_random_3d_fields(n=16,nz=9)
+    theta=250*np.exp(.02**2*u.z/9.81)+th
+    pres=xr.ones_like(u)*(1e5*np.exp(-u.z/7000))
+    ds=xr.Dataset(dict(u=u,v=v,w=w,theta=theta,pressure=pres,
+                       divergence=xr.ones_like(u)*999,vorticity=xr.ones_like(u)*999))
+    cfg=SimpleNamespace(compute=ComputeConfig(horizontal_derivative='compact6',periodic_axes=['x','y'],
+                           dx=dx,dy=dx,nyquist_cutoff=False,include_k0=True))
+    out=compute_budget(ds,cfg).compute()
+    ref=compute_budget(ds.drop_vars(['divergence','vorticity']),cfg).compute()
+    assert out.attrs['horizontal_derivative']=='compact6'
+    for key in ('pi_nke','pi_vke','pi_ape','rke','dke'):
+        assert np.allclose(out[key],ref[key]),key
+    for key in ('pi_nke','pi_vke','pi_ape'):
+        assert float(np.abs(out[key].isel(wavenumber=0)).max()) < 1e-10*float(np.abs(out[key]).max()),key
+    assert 'derivative_scheme' not in ds.x.attrs
+
+
 if __name__ == "__main__":
     tests = [test_hke_transfer_conserves_and_closes, test_flux_and_invariant_forms_agree,
              test_vke_and_ape_transfers_conserve, test_dell_matches_lattice_sum,
@@ -2620,7 +2711,10 @@ if __name__ == "__main__":
              test_periodicity_detected_from_the_seam,
              test_scale_transfer_detects_periodic_axes,
              test_generalized_transfer_production_derivative_convergence,
-             test_filter_scales_preserved_and_support_validated]
+             test_filter_scales_preserved_and_support_validated,
+             test_compact6_accuracy_boundaries_and_chunks,
+             test_compact6_conservation_and_transfer_accuracy,
+             test_compact6_budget_configuration]
     failed = 0
     for t in tests:
         print(f"{t.__name__}")

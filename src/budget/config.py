@@ -31,6 +31,7 @@ class ComputeConfig:
     # test, see budget.resolve_periodic_axes), or a list ("x", "y"; [] = none); a global
     # longitude always is
     periodic_axes: list[str] | str | None = None
+    horizontal_derivative: str = "fd2"  # or compact6 (uniform horizontal axes only)
     shape_parameter: float = 1.0  # Shape parameter p for the mollifier filter
     # scale_transfer: generalized transfer D*_ell = D_ell - C_ell + V_ell, the counterpart of the
     # flux-form spectral transfer (see inter_scale_transfers.transfer_correction)
@@ -153,6 +154,8 @@ def apply_overrides(cfg, args):
         _set_nested(cfg, ["compute", "cumulative"], bool(cum))
 
     _set_nested(cfg, ["compute", "transfer_form"], _get(args, "transfer_form"))
+
+    _set_nested(cfg, ["compute", "horizontal_derivative"], _get(args, "horizontal_derivative"))
 
     pa = _get(args, "periodic_axes")
     if pa:

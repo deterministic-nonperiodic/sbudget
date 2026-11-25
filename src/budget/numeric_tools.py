@@ -1,4 +1,6 @@
 from typing import Tuple
+from functools import lru_cache
+from scipy.linalg import cholesky_banded, cho_solve_banded
 
 import numpy as np
 import xarray as xr
@@ -86,6 +88,97 @@ def mark_periodic(ds, dims):
     return ds
 
 
+@lru_cache(maxsize=32)
+def _compact6_factor(n):
+    """Reusable SPD tridiagonal factor; LAPACK solves accept many RHS columns."""
+    band = np.zeros((2, n))
+    band[0] = 1.0
+    band[1, :-1] = 1.0 / 3.0
+    return cholesky_banded(band, lower=True, check_finite=False)
+
+
+def _compact6_solve(rhs):
+    return cho_solve_banded((_compact6_factor(rhs.shape[0]), True), rhs,
+                            check_finite=False)
+
+
+@lru_cache(maxsize=32)
+def _compact6_cyclic_correction(n):
+    # A = T + U V^T, with the two periodic corner couplings in U V^T.
+    u = np.zeros((n, 2))
+    u[0, 0] = u[-1, 1] = 1.0 / 3.0
+    z = _compact6_solve(u)
+    inverse = np.linalg.inv(np.eye(2) + z[[-1, 0], :])
+    return z, inverse
+
+
+def _compact6_numpy(values, delta, periodic):
+    """Differentiate last axis: sixth-order interior and sixth-order end closures.
+
+    The bounded closure uses explicit seven-point formulas at the first/last
+    two nodes. It is not asserted to be a summation-by-parts operator.
+    """
+    n = values.shape[-1]
+    if n < 7:
+        raise ValueError("compact6 requires at least 7 points on the differentiated axis")
+    f = np.asarray(values, dtype=np.float64).reshape(-1, n).T
+    if periodic:
+        rhs = ((14.0 / 9.0) * (np.roll(f, -1, axis=0) - np.roll(f, 1, axis=0)) / 2.0
+               + (1.0 / 9.0) * (np.roll(f, -2, axis=0) - np.roll(f, 2, axis=0)) / 4.0) / delta
+        base = _compact6_solve(rhs)
+        z, inverse = _compact6_cyclic_correction(n)
+        result = base - z @ (inverse @ base[[-1, 0]])
+    else:
+        result = np.empty_like(f)
+        # Polynomial-exact through degree six; mirrored at the right end.
+        for i in (0, 1):
+            nodes = np.arange(7, dtype=float) - i
+            target = np.zeros(7)
+            target[1] = 1.0
+            weights = np.linalg.solve(nodes[None, :] ** np.arange(7)[:, None], target)
+            result[i] = weights @ f[:7] / delta
+            result[-1-i] = -weights @ f[-7:][::-1] / delta
+        rhs = ((14.0 / 9.0) * (f[3:-1] - f[1:-3]) / 2.0
+               + (1.0 / 9.0) * (f[4:] - f[:-4]) / 4.0) / delta
+        rhs[0] -= result[1] / 3.0
+        rhs[-1] -= result[-2] / 3.0
+        result[2:-2] = _compact6_solve(rhs)
+    return result.T.reshape(values.shape)
+
+
+def mark_horizontal_derivative(ds, scheme="fd2"):
+    """Return a shallow copy with an explicit horizontal derivative choice.
+
+    Coordinate metadata follows products/slices and Dask graphs, avoiding a
+    process-global numerical setting. Vertical/staggered operators are unchanged.
+    """
+    if scheme not in ("fd2", "compact6"):
+        raise ValueError("horizontal_derivative must be 'fd2' or 'compact6'")
+    ds = ds.copy()
+    for dim in get_spatial_dims(ds):
+        coord = ds[dim].copy()
+        if scheme == "compact6" and (coord.size < 7 or uniform_spacing(coord) is None):
+            raise ValueError(f"compact6 requires a uniform axis with at least 7 points: {dim}")
+        coord.attrs["derivative_scheme"] = scheme
+        ds = ds.assign_coords({dim: coord})
+    return ds
+
+
+def _compact6_derivative(da, dim):
+    delta = uniform_spacing(da[dim])
+    if delta is None or da.sizes[dim] < 7:
+        raise ValueError(f"compact6 requires a uniform axis with at least 7 points: {dim}")
+    chunks = da.chunksizes if da.chunks is not None else None
+    # A compact solve couples the full line. Restore caller chunking afterwards.
+    work = da.chunk({dim: -1}) if chunks else da
+    out = xr.apply_ufunc(
+        _compact6_numpy, work, input_core_dims=[[dim]], output_core_dims=[[dim]],
+        kwargs={"delta": delta, "periodic": is_periodic(da[dim])},
+        dask="parallelized", output_dtypes=[np.float64], keep_attrs=True)
+    out = out.transpose(*da.dims)
+    return out.chunk(chunks) if chunks else out
+
+
 def _coordinate_derivative(da: xr.DataArray, dim: str) -> xr.DataArray:
     """d(da)/d[coord] by centred differences: wrapping around on a periodic coordinate (uniform
     spacing, the same stencil everywhere), one-sided second order at the ends otherwise.
@@ -94,6 +187,11 @@ def _coordinate_derivative(da: xr.DataArray, dim: str) -> xr.DataArray:
     makes the skew-symmetric transfers sum exactly to zero over wavenumbers.
     """
     coord = da[dim]
+    scheme = coord.attrs.get("derivative_scheme", "fd2")
+    if scheme == "compact6":
+        return _compact6_derivative(da, dim)
+    if scheme != "fd2":
+        raise ValueError(f"Unknown derivative scheme: {scheme}")
     if not is_periodic(coord):
         return da.differentiate(dim, edge_order=2)
     delta = uniform_spacing(coord)
