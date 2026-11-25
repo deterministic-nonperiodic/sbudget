@@ -1121,7 +1121,8 @@ def transfer_correction(
 
         D*_ℓ = D_ℓ - C_ℓ + V_ℓ
 
-    the physical-space counterpart of the flux-form spectral transfer T(k).
+    the physical-space counterpart of the spectral transfer in the periodic continuum
+    derivation, under the matching-filter and all-mode assumptions below.
 
     D_ℓ (Duchon & Robert 2000) closes the local budget of the mixed energy ½ u·ū only for
     non-divergent u advected horizontally. T(k) is the spectrum of the skew-symmetric advection
@@ -1130,8 +1131,15 @@ def transfer_correction(
 
     with u the components of the increments,
 
-    and the domain mean of D*_ℓ equals Σ_k T(k) [1 - Ĝ(kℓ)], Ĝ the transfer function of the
-    filter of D_ℓ, with
+    In the periodic continuum formulation, the horizontal domain mean of D*_ℓ equals
+    Σ_k T(k) [1 - Ĝ_ℓ(k)], with individual Fourier modes, all modes retained and the same
+    convolution filter on both sides. Lateral transport vanishes there, so split and unsplit
+    spectra coincide. This is not a pointwise equality or an equality to Pi at one wavenumber.
+    Finite differences, sampled kernels, shell-center weights and mode truncation can leave
+    errors even on periodic grids. Reflected filtering on bounded domains differs from
+    original-domain Fourier convolution; neither the full nor interior spectrum is guaranteed
+    to match this diagnostic. Exact FFT evaluation of the lattice sum is a separate property.
+    The corrections are
 
         C_ℓ = ¼ δ (u·ū) + ¼ u·(δu)‾ - ¼ |u|² δ̄ - ¼ δ (|u|²)‾     (dilatational exchange)
         V_ℓ = ½ w (ū·∂z u - u·∂z ū)                             (vertical exchange)
@@ -1464,7 +1472,7 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     energy_transfer_rate = energy_transfer_rate.to_dataset()
 
     # ----------------------------------------------------------------------------
-    # Physical-space counterpart of the flux-form spectral transfer (optional):
+    # Generalized diagnostic; spectral equivalence has periodic continuum assumptions:
     #     D*_ℓ = D_ℓ - C_ℓ + V_ℓ    (see transfer_correction)
     # ----------------------------------------------------------------------------
     if generalized:
@@ -1487,8 +1495,9 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
             'units': "W / kg",
             'long_name': "Generalized transfer rate of kinetic energy across scales",
             'description': f"D_ell {' '.join(terms)}, increments of {', '.join(velocity_vars)}: "
-                           "counterpart of the flux-form spectral transfer (its domain mean is "
-                           "the kernel-weighted spectral transfer). Positive means forward "
+                           "its horizontal mean equals the same-filter, all-mode spectral transfer "
+                           "in the periodic continuum formulation; discrete operators and bounded "
+                           "filtering can introduce discrepancies. Positive means forward "
                            "energy transfer towards smaller scales"
         })
         energy_transfer_rate["energy_transfer_generalized"] = generalized_rate

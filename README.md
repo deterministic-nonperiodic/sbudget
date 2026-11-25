@@ -339,8 +339,19 @@ C_\ell = \tfrac14\,\delta\,(\mathbf{u}\cdot\bar{\mathbf{u}}) + \tfrac14\,\mathbf
 \tfrac14\,|\mathbf{u}|^2\,\bar\delta - \tfrac14\,\delta\,\overline{|\mathbf{u}|^2}, \qquad
 V_\ell = \tfrac12\,w\left(\bar{\mathbf{u}}\cdot\partial_z\mathbf{u} - \mathbf{u}\cdot\partial_z\bar{\mathbf{u}}\right)$$
 
-($\delta$ the horizontal divergence, bar the filter of $\mathcal{T}_\ell$) has a domain mean equal
-to the flux-form spectral transfer seen through the same filter, $\sum_k T(k)\,[1-\hat G(k\ell)]$.
+($\delta$ the horizontal divergence, bar the filter of $\mathcal{T}_\ell$) has, in the periodic
+continuum formulation, a horizontal domain mean equal to the spectral transfer weighted by the
+same filter, $\sum_{\mathbf k} T(\mathbf k)\,[1-\hat G_\ell(\mathbf k)]$, with all modes retained.
+Lateral transport vanishes there, so split and unsplit spectra coincide. This is not an exact
+identity for arbitrary numerical operators: finite differences, sampled kernels, shell-center
+weights and mode truncation can introduce discrepancies even on a periodic grid. On bounded
+domains the reflected physical-space filter also differs from original-domain Fourier filtering;
+keeping or removing the spectral lateral term does not alone guarantee equality.
+For controlled verification, apply the sampled kernel response to each Fourier mode before
+aggregation, retain all modes, and use matched derivative and boundary conventions. Analytic
+or resolved Fourier derivatives help isolate kernel quadrature on smooth periodic test fields;
+nonlinear products must remain sufficiently resolved to control aliasing. These verification
+choices do not change the production finite-difference operators.
 It is written to `energy_transfer_generalized`; `energy_transfer` is unchanged. $C _\ell$ is the
 divergence part of the point-split energy balance of compressible turbulence (Galtier & Banerjee
 2011; Banerjee & Galtier 2014; Eyink & Drivas 2018, Eq. 131), taken at unit density and without
