@@ -557,3 +557,17 @@ supplied divergence with compact6. Results record `horizontal_derivative` in met
 This improves the smooth periodic convergence benchmark but does not establish an
 exact product rule or equality between reflected filtering and periodic convolution.
 It has not been made the default for historical manuscript comparisons.
+
+
+### Rotational and divergent energy proxies
+
+`rke` and `dke` divide the spectra of physical-space vorticity and divergence by
+`2 k^2`, using the true grid length, including odd x lengths. Their undefined
+zero modes are explicitly zero; mean-flow kinetic energy belongs to HKE.
+These are derivative-based proxies, not an exact discrete velocity partition.
+On a uniform unwindowed periodic Cartesian grid with matching derivative symbols
+`i q_x`, `i q_y`, their sum is `(q_x^2 + q_y^2)/k^2` times HKE for nonzero modes.
+FD2 retains 57.3% for an x-directed five-grid-spacing wave; compact FD6 retains
+99.5%, but both lose sensitivity near Nyquist. Boundary operators, spatial
+weighting and tapering introduce additional differences. This correction preserves
+the proxy definition; it does not introduce a Fourier velocity projection.

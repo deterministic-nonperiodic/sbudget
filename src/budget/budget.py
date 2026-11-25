@@ -31,9 +31,9 @@ _BUDGET_META = {
     "hke": ("horizontal_kinetic_energy_spectrum",
             "Spectrum of horizontal kinetic energy per unit mass", "m**2 / s**2"),
     "rke": ("rotational_kinetic_energy_spectrum",
-            "Spectrum of rotational kinetic energy per unit mass", "m**2 / s**2"),
+            "Derivative-based rotational kinetic energy proxy per unit mass", "m**2 / s**2"),
     "dke": ("divergent_kinetic_energy_spectrum",
-            "Spectrum of divergent kinetic energy per unit mass", "m**2 / s**2"),
+            "Derivative-based divergent kinetic energy proxy per unit mass", "m**2 / s**2"),
     "vke": ("vertical_kinetic_energy_spectrum",
             "Spectrum of vertical kinetic energy per unit mass", "m**2 / s**2"),
     "ape": ("available_potential_energy_spectrum",
@@ -197,16 +197,18 @@ def ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t, name="ref_
 @budget_metadata
 def divergent_kinetic_energy_spectra(divergence: xr.DataArray, dx: float, dy: float,
                                      name="dke") -> xr.DataArray:
-    """Divergent kinetic energy per unit mass spectrum: DKE = ½ |∂|² / k²."""
+    """Derivative-based divergent energy proxy: DKE = ½ |∂|² / k² for k > 0; DC = 0."""
     dke = scalar_spectrum(divergence)
 
     # recover original grid size
-    nx, ny = 2 * (dke['kx'].size - 1), dke['ky'].size
+    nx, ny = int(dke['nx_grid']), dke.sizes['ky']
 
     # Scale by 2 k²
     kh = horizontal_wavenumber_magnitude(nx, ny, dx, dy)
 
-    dke = 0.5 * dke / kh.clip(min=epsilon) ** 2
+    k2 = xr.DataArray(kh ** 2, dims=("ky", "kx"))
+    # Inverse Laplacian is undefined at DC; this proxy excludes the mean flow.
+    dke = (0.5 * dke / k2.where(k2 > 0)).where(k2 > 0, 0.0)
 
     return dke.rename(name)
 
@@ -214,15 +216,17 @@ def divergent_kinetic_energy_spectra(divergence: xr.DataArray, dx: float, dy: fl
 @budget_metadata
 def rotational_kinetic_energy_spectra(vorticity: xr.DataArray, dx: float, dy: float,
                                       name="rke") -> xr.DataArray:
-    """Rotational kinetic energy per unit mass spectrum: RKE = ½ |ζ|² / k²."""
+    """Derivative-based rotational energy proxy: RKE = ½ |ζ|² / k² for k > 0; DC = 0."""
     rke = scalar_spectrum(vorticity)
 
     # recover original grid size
-    nx, ny = 2 * (rke['kx'].size - 1), rke['ky'].size
+    nx, ny = int(rke['nx_grid']), rke.sizes['ky']
 
     # Scale by 2 k²
     kh = horizontal_wavenumber_magnitude(nx, ny, dx, dy)
-    rke = 0.5 * rke / kh.clip(min=epsilon) ** 2
+    k2 = xr.DataArray(kh ** 2, dims=("ky", "kx"))
+    # Inverse Laplacian is undefined at DC; this proxy excludes the mean flow.
+    rke = (0.5 * rke / k2.where(k2 > 0)).where(k2 > 0, 0.0)
 
     return rke.rename(name)
 
