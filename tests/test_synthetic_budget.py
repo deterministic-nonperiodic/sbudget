@@ -2504,6 +2504,44 @@ def test_cartesian_grid_is_not_global():
     assert infer_boundary_conditions(lon)[0] == "periodic"
 
 
+
+
+def test_generalized_transfer_production_derivative_convergence():
+    """Fixed physical field/filter: production FD2 correspondence converges at order two.
+
+    This deliberately uses production derivatives rather than supplied analytic ones.
+    It does not assert a finite-grid equality between the two diagnostics.
+    """
+    from budget.numeric_tools import mark_periodic
+    errors = []
+    for n in (32, 64, 128):
+        L, ell = 64000.0, 8000.0
+        x = np.arange(n) * L / n
+        X, _ = np.meshgrid(x, x)
+        phase = 4 * np.pi * X / L
+        u = 4 + 1.3 * np.cos(phase) + 0.8 * np.cos(2 * phase + 0.9)
+        ds = _as_dataset(u, np.zeros_like(u), x)
+        ds["w"] = xr.zeros_like(ds.u)
+        mark_periodic(ds, ["x", "y"])
+        # An extra larger scale extends the separation grid, preventing fallback
+        # trimming of the target scale after radial bins are constructed.
+        result = inter_scale_kinetic_energy_transfer(
+            ds, scales=np.array([ell, 1.1 * ell]),
+            x_coord_boundary="periodic", y_coord_boundary="periodic",
+            allow_rechunk=False, divergence_correction=True)
+        assert ell in result.scale.values
+        physical = float(result.energy_transfer_generalized.sel(scale=ell).isel(z=1).mean())
+        response = _lattice_filter_response(n, L / n, ell)
+        weights = 1 - np.fft.fftshift(response, axes=0)[:, :n // 2 + 1]
+        transfer = nonlinear_hke_transfer_flux(ds.u, ds.v, ds.w, conservative=True).isel(z=1)
+        spectral = float((transfer * weights).sum())
+        errors.append(abs((physical - spectral) / spectral))
+    # Broad order bounds check convergence, not memorized decimal output.
+    ratios = np.asarray(errors[:-1]) / np.asarray(errors[1:])
+    assert np.all((ratios > 3.5) & (ratios < 4.6)), (errors, ratios)
+    assert 0 < errors[-1] < 0.012, errors
+
+
 if __name__ == "__main__":
     tests = [test_hke_transfer_conserves_and_closes, test_flux_and_invariant_forms_agree,
              test_vke_and_ape_transfers_conserve, test_dell_matches_lattice_sum,
@@ -2559,7 +2597,8 @@ if __name__ == "__main__":
              test_spatial_dims_from_units_and_axes,
              test_errico_detrend,
              test_periodicity_detected_from_the_seam,
-             test_scale_transfer_detects_periodic_axes]
+             test_scale_transfer_detects_periodic_axes,
+             test_generalized_transfer_production_derivative_convergence]
     failed = 0
     for t in tests:
         print(f"{t.__name__}")
