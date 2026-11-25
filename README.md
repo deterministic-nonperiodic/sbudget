@@ -507,3 +507,12 @@ is the area growth from padding the plane by the largest shift (≈ 3–4 for th
 each process also caches the kernel spectra (≤ 2 GB). Peak memory is therefore about the number
 of threads times one plane's working set, independent of the number of times and levels, and
 run time is linear in the number of planes.
+
+### Filter-scale validation
+
+Explicit physical filter scales are preserved exactly. Invalid values, scales below the
+coarser grid spacing, or requests whose radius `2*ell` exceeds the available separation
+range now raise `ValueError`; they are not clipped, silently omitted, or replaced by
+a radial-bin center. Radial filtering must retain every nonzero lattice shift inside
+the kernel support. Omit `scales` to generate supported scales automatically. Periodic
+Cartesian extents include the closing grid cell.

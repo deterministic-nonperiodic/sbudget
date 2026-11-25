@@ -205,15 +205,8 @@ def _sanitize_scales(
         return None
 
     arr = _ensure_1d_numeric(scales)
-    arr = arr[np.isfinite(arr)]
-    arr = arr[arr > 0]
-
-    if arr.size == 0:
-        if verbose:
-            print(f"[GRID] All provided scales invalid → using r_step={r_step:.2f} m.")
-        return np.array([r_step], dtype=float)
-
-    arr = np.maximum(arr, r_step)
+    if arr.size == 0 or not np.all(np.isfinite(arr)) or np.any(arr < r_step):
+        raise ValueError(f"scales must be finite and at least the grid spacing ({r_step:g} m)")
     return np.unique(arr)
 
 
@@ -257,24 +250,24 @@ def compute_kernel_grid(
     r_values = np.arange(r_step, eff_max_r + r_step * 0.51, r_step)
     if r_values.size == 0: raise ValueError("Failed to generate r-values.")
 
-    # Final scale trimming
+    # Explicit scales are never substituted or silently dropped. The mollifier
+    # has radius 2*ell; a bin's mean radius is not its support boundary.
     if scales_arr is None:
-        final_scales = r_values.copy()
-    else:
-        mask = (scales_arr >= r_step) & (scales_arr <= eff_max_r)
-        final_scales = scales_arr[mask]
-
+        final_scales = r_values[r_values <= eff_max_r / 2.0]
         if final_scales.size == 0:
-            max_requested = scales_arr.max()
-            fallback = max(min(max_requested, eff_max_r), r_step)
-            if verbose: print(f"[GRID] Requested scales outside of usable range → "
-                              f"using {fallback} m")
-            final_scales = np.array([fallback], dtype=float)
+            raise ValueError("Domain/separation limit is too small for a supported filter scale")
+    else:
+        if np.any(2.0 * scales_arr > eff_max_r * (1.0 + 1e-12)):
+            raise ValueError(f"Requested scales need separation radius 2*ell; maximum supported "
+                             f"scale is {eff_max_r / 2:g} m. Increase the domain/max_r or "
+                             "request smaller scales.")
+        final_scales = scales_arr
 
     # Create kernel coordinates
     r_da = xr.DataArray(r_values, name="r", dims="r",
                         attrs={"standard_name": "radial_distance",
-                               "long_name": "Separation distance", "units": "m"})
+                               "long_name": "Separation distance", "units": "m",
+                               "max_separation": eff_max_r})
 
     scale_da = xr.DataArray(final_scales, name="scale", dims="scale",
                             attrs={"standard_name": "horizontal_scale",
@@ -491,32 +484,26 @@ def adjust_scales_after_r_filter(
         scale_da: xr.DataArray,
         r_da: xr.DataArray,
         verbose: bool = False,
+        *, support_radius: float | None = None,
+        explicit: bool = True,
 ) -> xr.DataArray:
-    """ Adjust scale coordinate after directional filtering of r. """
+    """Validate support without replacing requested scales by bin-center values.
 
-    r_min = float(r_da.min())
-    r_max = float(r_da.max())
-    kernel_support = r_max / 2.0
-
-    # Trim to r-range and apply kernel support condition
-    mask = (scale_da >= r_min) & (scale_da <= r_max) & (scale_da <= kernel_support)
-    masked_scale = scale_da.where(mask, drop=True).values
-
-    #  Deduplicate
-    if masked_scale.size > 1:
-        masked_scale = np.unique(masked_scale)
-
-    # 3. Fallback: picking the best possible scale
-    if masked_scale.size == 0:
-        original = float(scale_da.max())
-        fallback = max(min(original, kernel_support), r_min)
-        masked_scale = [fallback]
-
-        if verbose:
-            print(f"[GRID] No valid scales after filtering; fallback scale={fallback:.2f} m.")
-
-    # recover metadata
-    return xr.DataArray(masked_scale, dims="scale", name="scale", attrs=scale_da.attrs)
+    The caller supplies the geometric support radius (or metadata), reduced to
+    the first missing lattice shift if radial filtering has left any holes.
+    """
+    if support_radius is None:
+        support_radius = r_da.attrs.get("max_separation")
+    if support_radius is None:
+        raise ValueError("Geometric support_radius is required; bin centers do not define support")
+    values = np.asarray(scale_da.values)
+    keep = 2.0 * values <= float(support_radius) * (1.0 + 1e-12)
+    if explicit and not np.all(keep):
+        raise ValueError("Requested scales have incomplete lattice support after radial filtering; "
+                         "reduce scales or use min_valid_shifts=1")
+    if not np.any(keep):
+        raise ValueError("No filter scales have complete lattice support")
+    return scale_da.isel(scale=np.flatnonzero(keep))
 
 
 # ============================================================================
@@ -595,6 +582,12 @@ def scale_increments(
         raise TypeError("y_coord must be a 1D xarray.DataArray")
 
     use_geode, grid_res, center, domain = compute_grid_metrics(x_coord, y_coord)
+    # Endpoint-exclusive periodic coordinates include the closing grid cell.
+    # Geographic global extents are handled by their existing geodesic metrics.
+    if not use_geode:
+        xb, yb = infer_boundary_conditions(x_coord, **kwargs)
+        domain = tuple(length + step if boundary in ("periodic", "wrap") else length
+                       for length, step, boundary in zip(domain, grid_res, (xb, yb)))
 
     # Kernel Coordinates (r, scale) - Defines the maximum extent
     r_da, scale_da = compute_kernel_grid(
@@ -603,7 +596,8 @@ def scale_increments(
         max_distance=kwargs.get("max_r"),
         verbose=verbose,
     )
-    r_max_pre_filter = float(r_da.max())
+    support_radius = float(r_da.attrs["max_separation"])
+    r_max_pre_filter = max(float(r_da.max()), support_radius)
 
     # Shift Grid Construction: Use res_factor for larger grid
     nx_da, ny_da = build_shift_grid(r_max_pre_filter * res_factor, grid_res)
@@ -651,7 +645,16 @@ def scale_increments(
     ds = ds.sel(r=filter_by_directional_coverage(ds, min_shifts))
 
     # Scale Adjustment after Filtering (Trimming the 'scale' coordinate)
-    ds["scale"] = adjust_scales_after_r_filter(scale_da, ds["r"], verbose)
+    used = ds["mask"].any("r").values
+    distances = ds["distance_grid"].values
+    missing = distances[(distances > 0) & (distances < support_radius) & ~used]
+    if missing.size:
+        support_radius = min(support_radius, float(missing.min()))
+    supported = adjust_scales_after_r_filter(
+        scale_da, ds["r"], verbose, support_radius=support_radius,
+        explicit=kwargs.get("scales") is not None)
+    ds = ds.sel(scale=supported.values)
+    ds.attrs["filter_support_radius"] = support_radius
 
     # Diagnostics
     if verbose:

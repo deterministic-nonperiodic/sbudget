@@ -2523,10 +2523,8 @@ def test_generalized_transfer_production_derivative_convergence():
         ds = _as_dataset(u, np.zeros_like(u), x)
         ds["w"] = xr.zeros_like(ds.u)
         mark_periodic(ds, ["x", "y"])
-        # An extra larger scale extends the separation grid, preventing fallback
-        # trimming of the target scale after radial bins are constructed.
         result = inter_scale_kinetic_energy_transfer(
-            ds, scales=np.array([ell, 1.1 * ell]),
+            ds, scales=np.array([ell]),
             x_coord_boundary="periodic", y_coord_boundary="periodic",
             allow_rechunk=False, divergence_correction=True)
         assert ell in result.scale.values
@@ -2540,6 +2538,29 @@ def test_generalized_transfer_production_derivative_convergence():
     ratios = np.asarray(errors[:-1]) / np.asarray(errors[1:])
     assert np.all((ratios > 3.5) & (ratios < 4.6)), (errors, ratios)
     assert 0 < errors[-1] < 0.012, errors
+
+
+
+def test_filter_scales_preserved_and_support_validated():
+    from budget.grid_utils import scale_increments
+    x = xr.DataArray(np.arange(256) * 250., dims="x")
+    y = xr.DataArray(np.arange(256) * 250., dims="y")
+    inc = scale_increments(x, y, scales=[8000.])
+    assert np.array_equal(inc.scale.values, [8000.]), inc.scale.values
+    radius = inc.distance_grid.values
+    used = inc["mask"].any("r").values
+    assert np.all(used[(radius > 0) & (radius < 16000.)])
+    for kwargs in ({"scales": [8000., 20000.]}, {"scales": [8000.], "max_r": 15000.},
+                   {"scales": [100.]}, {"scales": [np.nan]},
+                   {"scales": [8000.], "min_valid_shifts": 5}):
+        try:
+            scale_increments(x, y, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Unsupported request silently accepted: {kwargs}")
+    automatic = scale_increments(x, y)
+    assert np.all(2 * automatic.scale.values <= automatic.attrs["filter_support_radius"])
 
 
 if __name__ == "__main__":
@@ -2598,7 +2619,8 @@ if __name__ == "__main__":
              test_errico_detrend,
              test_periodicity_detected_from_the_seam,
              test_scale_transfer_detects_periodic_axes,
-             test_generalized_transfer_production_derivative_convergence]
+             test_generalized_transfer_production_derivative_convergence,
+             test_filter_scales_preserved_and_support_validated]
     failed = 0
     for t in tests:
         print(f"{t.__name__}")
