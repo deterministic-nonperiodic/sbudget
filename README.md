@@ -186,6 +186,23 @@ adds a $k = 0$ bin to every term). `lf_pres` at $k > 0$ does not depend on it.
 
 #### Reading the output
 
+The APE reference is the instantaneous horizontal-mean potential temperature. Its
+stratification defines gamma, while hydrostatic integration anchored to mean Exner
+at the lowest analyzed height defines the pressure reference (not generally the
+horizontal-mean model Exner above that height). `ref_ape` adds the evolution of this
+quadratic APE reference: `0.5 gamma_t spectrum(theta') - gamma cospectrum(theta', theta_mean_t)`.
+It is a reference tendency, not an interscale transfer or a KE conversion. The second
+term vanishes for nonzero ordinary unwindowed Fourier modes but is retained for the
+configured spectral preprocessing. Positive quadratic APE requires stable stratification.
+
+Reference time derivatives use second-order nonuniform differences in seconds
+(two samples give a secant). Supply multiple outputs with datetime/cftime coordinates
+or numeric time with physical units. Single snapshots and uninterpretable time axes
+omit `ref_ape`; `ape_reference_tendency` records why it is unavailable. Absence is
+not zero. These sampled derivatives have temporal truncation error and do not enforce
+an exact discrete product rule. A fixed reference would require consistently changing
+the perturbation, stratification, conversions and hydrostatic reference together.
+
 Every term is written per unit mass (W kg⁻¹), with dimensions (`time`, `z`, `wavenumber`);
 `wavenumber` is in rad m⁻¹ and the wavelength is $2\pi/k$. With `cumulative: true` (the default)
 each transfer, flux and conversion term $X$ is accumulated from the smallest resolved scale,
@@ -226,7 +243,7 @@ What the terms do:
 |---|---|---|---|---|---|
 | HKE | `pi_nke`, `pi_lke` (Coriolis) | `cad` ($C_{A\to h}$, positive: HKE gains) | `vfd_dke + j_hke`, `vfd_pres + j_pres` | `lf_hke`, `lf_pres` | `div_hke`, `div_pres`, `np_hke` |
 | VKE | `pi_vke` | `caz` ($C_{A\to z}$) | `vfd_vke + j_vke` | `lf_vke` | `div_vke`, `np_vke` |
-| APE | `pi_ape` | `-(cad + caz)` ($-C_A$) | `vfd_ape + j_ape` | `lf_ape` | `div_ape` |
+| APE | `pi_ape` | `-(cad + caz)` ($-C_A$) | `vfd_ape + j_ape` | `lf_ape` | `div_ape`, `ref_ape` |
 
 * **Transfers** (`pi_*`) only redistribute energy among scales: including $k = 0$ they sum to
   zero. A transfer that is positive and flat over a range of $k$ is a constant downscale flux

@@ -48,6 +48,7 @@ HKE_TERMS = [
      None),
 ]
 APE_TERMS = [
+    (["ref_ape"], r"$\mathcal{R}_A$ reference evolution", "tab:olive", None),
     (["pi_ape"], r"$\Pi_A$ interior transfer", "tab:blue", ["mf_ape"]),
     (["lf_ape"], r"$\nabla_h\cdot F_A$ lateral APE flux", "tab:purple", ["lf0_ape"]),
     (["-cad", "-caz"], r"$-C_A$ conversion to kinetic energy", "tab:red", None),

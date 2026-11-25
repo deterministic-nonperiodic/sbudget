@@ -14,7 +14,7 @@ from .numeric_tools import horizontal_divergence, relative_vorticity
 from .spectral_primitives import horizontal_wavenumber_magnitude, isotropize, dc_component
 from .spectral_primitives import scalar_spectrum, scalar_cross_spectrum, vector_cross_spectrum
 from .spectral_primitives import SPECTRAL_CFG
-from .thermodynamics import hydrostatic_exner_function
+from .thermodynamics import hydrostatic_exner_function, reference_time_derivative
 from .thermodynamics import potential_temperature, exner_function, density, lorenz_parameter
 from .vertical import (is_lorenz_staggered, interp_full_to_half, diff_full_to_half,
                        half_to_full_mean, diff_half_to_full)
@@ -26,6 +26,8 @@ from .vertical import (is_lorenz_staggered, interp_full_to_half, diff_full_to_ha
 _BUDGET_UNITS = "watt / kilogram"
 
 _BUDGET_META = {
+    "ref_ape": ("ape_reference_evolution",
+                "APE tendency due to evolving reference temperature and norm", _BUDGET_UNITS),
     "hke": ("horizontal_kinetic_energy_spectrum",
             "Spectrum of horizontal kinetic energy per unit mass", "m**2 / s**2"),
     "rke": ("rotational_kinetic_energy_spectrum",
@@ -180,6 +182,16 @@ def available_potential_energy_spectra(theta_prime: xr.DataArray, gamma: xr.Data
 
     ape = 0.5 * gamma * scalar_spectrum(theta_prime)
     return ape.rename(name)
+
+
+@budget_metadata
+def ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t, name="ref_ape"):
+    """Reference evolution, not interscale transfer: gamma_t |theta'|²/2
+    minus gamma (theta', theta_mean_t), with the same spectral preprocessing.
+    """
+    return (0.5 * gamma_t * scalar_spectrum(theta_prime)
+            - gamma * scalar_cross_spectrum(
+                theta_prime, xr.ones_like(theta_prime) * theta_mean_t)).rename(name)
 
 
 @budget_metadata
@@ -891,6 +903,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     theta_mean = domain_mean(theta)
     theta_prime = theta - theta_mean
     gamma = lorenz_parameter(theta_mean)
+    gamma_t, reference_status = reference_time_derivative(gamma)
+    theta_mean_t, _ = reference_time_derivative(theta_mean)
 
     # Lorenz-staggered input (native half-level w): use the grid's own vertical operators for
     # dw/dz, the vertical fluxes and the pressure-work conversions (see budget.vertical)
@@ -1080,8 +1094,13 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                 name="div_ape")
     div_ape = _iso(div_ape_2d, dx, dy, cumulative=cumulative)
 
+    ref_ape = None
+    if gamma_t is not None and theta_mean_t is not None:
+        ref_ape = _iso(ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t),
+                       dx, dy, cumulative=cumulative)
+
     # --- ASSEMBLE ---
-    fluxes = [hke_1d, rke_1d, dke_1d, vke_1d, ape_1d,
+    fluxes = [ref_ape, hke_1d, rke_1d, dke_1d, vke_1d, ape_1d,
               pi_nke, pi_lke, pi_vke, pi_ape, vfd_dke, vfd_vke, vfd_ape,
               j_hke, j_vke, j_ape, vf_hke, vf_vke, vf_ape, cad, caz,
               vf_pres, vfd_pres, j_pres, div_pres, np_hke, np_vke,
@@ -1096,6 +1115,9 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
 
     # settings that determine how the output is read (netCDF attributes cannot be boolean)
     fluxes.attrs.update({
+        "ape_reference": "instantaneous horizontal mean theta; gamma from its stratification",
+        "ape_reference_tendency": reference_status,
+        "exner_reference": "hydrostatic integration from mean Exner at lowest analyzed height",
         "cumulative": int(bool(cumulative)),
         "nyquist_cutoff": int(nyquist_cutoff),
         "include_k0": int(include_k0),
