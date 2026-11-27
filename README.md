@@ -210,8 +210,8 @@ $X(k) = \sum_{k' \ge k} X(k')$: the net effect of all scales smaller than $2\pi/
 spectra (`hke`, `rke`, `dke`, `vke`, `ape`) are not accumulated, and the $k = 0$ terms (`mf_*`,
 `lf0_*`) have no `wavenumber` dimension. With `include_k0: true` the first bin is $k = 0$ and its
 cumulative value is the domain total of each term. The settings that change how the output is
-read (`cumulative`, `nyquist_cutoff`, `include_k0`, `transfer_form`, `periodic_axes`, detrending
-and taper) are stored as global attributes.
+read (`cumulative`, `nyquist_cutoff`, `include_k0`, `transfer_form`, `periodic_axes`, detrending,
+taper and the treatment of the energy spectra on bounded axes) are stored as global attributes.
 
 How to read a cumulative curve:
 
@@ -534,40 +534,69 @@ a radial-bin center. Radial filtering must retain every nonzero lattice shift in
 the kernel support. Omit `scales` to generate supported scales automatically. Periodic
 Cartesian extents include the closing grid cell.
 
-### Optional compact sixth-order horizontal derivatives
+### Horizontal derivatives
 
-Set `compute.horizontal_derivative: compact6` in YAML or pass
-`--horizontal-derivative compact6` to use the Lele sixth-order compact first derivative
-in both spectral and physical transfer calculations. `fd2` remains the default.
-The direct physical API accepts `horizontal_derivative="compact6"`; low-level
-spectral functions use coordinates marked by `mark_horizontal_derivative(ds, "compact6")`.
+`compute.horizontal_derivative` (`--horizontal-derivative`) selects the horizontal first
+derivative of the spectral and physical-space calculations: `compact6` (default), the Lele
+sixth-order compact scheme, or `fd2`, centred second-order differences. The direct physical
+API takes `horizontal_derivative=`; low-level spectral functions use the scheme marked on the
+coordinates by `mark_horizontal_derivative(ds, scheme)`, and coordinates without a mark are
+differenced with `fd2`.
 
-Compact6 requires uniform horizontal axes with at least seven points. Periodic axes
-use a cyclic tridiagonal solve; bounded axes use sixth-order seven-point explicit
-closures at their first/last two nodes and the compact interior solve. The bounded
-operator is not claimed to satisfy summation by parts. Vertical and Lorenz-staggered
-operators remain unchanged. Geographic metric factors still apply after coordinate
-differentiation. Full lines are required for each solve; Dask temporarily rechunks
-the differentiated axis and restores its chunk layout. The cached LAPACK band
-factorization handles multiple lines together.
+Compact6 requires uniform horizontal axes with at least seven points. Periodic axes use a
+cyclic tridiagonal solve, which is antisymmetric like the periodic FD2 stencil, so that the
+conservative transfers sum to zero over wavenumbers and the lateral fluxes vanish. Bounded
+axes use sixth-order seven-point explicit closures at their first and last two nodes and the
+compact interior solve; the operator is not claimed to satisfy summation by parts, but the
+interior transfers still sum to zero and interior plus lateral transfer equals the full
+transfer at every wavenumber, as with FD2 (both follow from Parseval's relation, not from the
+stencil). Near the grid scale compact6 is far closer to the exact derivative: it retains 99.5%
+of the energy of an x-directed five-grid-spacing wave where FD2 retains 57.3%, and the spurious
+lateral import that FD2's one-sided ends produce on a field that is periodic but treated as
+bounded is 50 to 200 times smaller in the synthetic tests. Vertical and Lorenz-staggered operators are unchanged;
+geographic metric factors still apply after coordinate differentiation. Each solve needs a
+full line, so Dask temporarily rechunks the differentiated axis and restores its chunk layout;
+the cached LAPACK band factorization handles many lines together.
 
-Selecting compact6 recomputes horizontal divergence and vorticity from velocity;
-stored model/FD2 derivatives are not reused. The physical API rejects an explicitly
-supplied divergence with compact6. Results record `horizontal_derivative` in metadata.
-This improves the smooth periodic convergence benchmark but does not establish an
-exact product rule or equality between reflected filtering and periodic convolution.
-It has not been made the default for historical manuscript comparisons.
+With compact6, horizontal divergence and vorticity are recomputed from the wind; stored model
+derivatives are used only with `fd2`. The physical API rejects an explicitly supplied
+divergence with compact6. Results record `horizontal_derivative` in their metadata. Select
+`fd2` to reproduce results computed before compact6 became the default.
 
 
-### Rotational and divergent energy proxies
+### Rotational and divergent energy
 
-`rke` and `dke` divide the spectra of physical-space vorticity and divergence by
-`2 k^2`, using the true grid length, including odd x lengths. Their undefined
-zero modes are explicitly zero; mean-flow kinetic energy belongs to HKE.
-These are derivative-based proxies, not an exact discrete velocity partition.
-On a uniform unwindowed periodic Cartesian grid with matching derivative symbols
-`i q_x`, `i q_y`, their sum is `(q_x^2 + q_y^2)/k^2` times HKE for nonzero modes.
-FD2 retains 57.3% for an x-directed five-grid-spacing wave; compact FD6 retains
-99.5%, but both lose sensitivity near Nyquist. Boundary operators, spatial
-weighting and tapering introduce additional differences. This correction preserves
-the proxy definition; it does not introduce a Fourier velocity projection.
+`energy_split` (`--energy-split`) sets how `rke` and `dke` are formed:
+
+- `helmholtz` (default): each Fourier mode of the wind is split into its projection on the
+  wavenumber vector (divergent part, `|k·û|²/2k²`) and the rest (rotational part,
+  `|k×û|²/2k²`), from the spectra and co-spectrum of u and v. No derivative is taken, and
+  RKE + DKE = HKE in every mode with k > 0. This is the Helmholtz decomposition of a periodic
+  field; on bounded axes it applies to the fields of `spectra_extension` below, which are
+  periodic by construction.
+- `proxy`: the spectra of physical-space vorticity and divergence divided by `2 k^2`. On a
+  uniform unwindowed periodic grid with derivative symbols `i q_x`, `i q_y` their sum is
+  `(q_x^2 + q_y^2)/k^2` times HKE: FD2 retains 57.3% for an x-directed five-grid-spacing
+  wave, compact FD6 99.5%, and both lose sensitivity near Nyquist.
+
+In both, the undefined zero mode is zero; mean-flow kinetic energy belongs to HKE. Stored
+vorticity and divergence are not used for the split: a model's divergence, computed on its own
+grid and interpolated to the output grid, generally has a different response near the grid
+scale than the derivative of the interpolated wind, and the parts would no longer add up to
+HKE. The choice is recorded in the attribute `energy_split`.
+
+On a bounded axis the FFT treats the domain as periodic, and the jump between its two ends
+leaks into every wavenumber of HKE, VKE and APE, which keep a flat tail near the grid scale.
+`spectra_extension` (`--spectra-extension`) sets how the energy spectra `hke`, `rke`, `dke`,
+`vke`, `ape` treat bounded axes:
+
+- `taper` (default): the fields are tapered along the bounded axes (the window of the spectral
+  configuration, DPSS by default, rescaled to keep the mean square; the mean, weighted with the
+  squared window, is kept). The tapered fields are periodic, so the tail is gone and the
+  Helmholtz split of the tapered wind is exact. The window spreads each mode over the width of
+  its transform, a few of the lowest shells, and weights the centre of the domain.
+- `none`: the fields as they are.
+
+Only the energy spectra are tapered: the budget terms are not, so that their sums over k remain
+the domain integrals of the original fields. The choice and the axes are recorded in the
+attributes `energy_spectra_extension` and `energy_spectra_treated_axes`.

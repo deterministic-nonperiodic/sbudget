@@ -283,7 +283,7 @@ def _cmd_compute(args) -> None:
                 "vertical_advection": bool(getattr(cfg.compute, "vertical_advection", False)),
                 "increment_components": getattr(cfg.compute, "increment_components", None),
                 "periodic_axes": getattr(cfg.compute, "periodic_axes", None),
-                "horizontal_derivative": getattr(cfg.compute, "horizontal_derivative", "fd2"),
+                "horizontal_derivative": getattr(cfg.compute, "horizontal_derivative", None) or "compact6",
                 # the reader has already removed the level mean (see io_utils.open_dataset)
                 "perturbation": False,
             }
@@ -434,12 +434,22 @@ def main(argv: list[str] | None = None) -> None:
                    "spectral_budget: no k = 0 bin (default; mf_* and lf0_* give the k = 0 "
                    "values of the interior and lateral terms).")
 
+    p_compute.add_argument("--spectra-extension", choices=["taper", "none"],
+                           help="spectral_budget energy spectra (hke, rke, dke, vke, ape) on "
+                                "bounded axes: of the fields tapered (taper, default; DPSS) or "
+                                "as they are (none). The budget terms are never tapered.")
+    p_compute.add_argument("--energy-split", choices=["helmholtz", "proxy"],
+                           help="rke and dke: Fourier projection of the wind (helmholtz, "
+                                "default; RKE + DKE = HKE in every mode) or spectra of "
+                                "vorticity and divergence over 2 k^2 (proxy).")
+
     _add_bool_pair(p_compute, "rechunk-spatial", "rechunk_spatial",
                    "Force single spatial chunks for FFTs (recommended).",
                    "Skip spatial rechunking (faster, less stable for FFT).")
 
     p_compute.add_argument("--horizontal-derivative", choices=["fd2", "compact6"],
-                           help="Horizontal derivatives: FD2 (default) or compact FD6 on uniform axes.")
+                           help="Horizontal derivatives: compact sixth order (compact6, default; uniform axes "
+                                "with at least 7 points) or second order (fd2).")
 
     _add_bool_pair(p_compute, "divergence-correction", "divergence_correction",
                    "scale_transfer: subtract the dilatational exchange C_ell of horizontally "

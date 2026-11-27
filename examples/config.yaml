@@ -18,6 +18,9 @@ compute:
   nyquist_cutoff: true      # isotropic bins stop at the Nyquist wavenumber of the coarser axis;
                             # false: bins extend to the grid corner (sums include every mode)
   include_k0: false         # true: first bin at wavenumber 0 (domain-mean mode, domain totals)
+  spectra_extension: taper  # energy spectra on bounded axes: tapered (DPSS); none
+  energy_split: helmholtz   # rke, dke: Fourier projection of the wind (exact); proxy: from vorticity, divergence
+  horizontal_derivative: compact6  # compact sixth order (uniform axes, >= 7 points); fd2: second order
   transfer_form: conservative  # conservative (skew-symmetric), flux or invariant spectral transfers
   periodic_axes: auto       # auto (seam test), [x], [x, y] or none: wrapping derivatives, no detrend
   # FFT stability & memory control

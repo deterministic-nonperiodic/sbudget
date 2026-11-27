@@ -1295,7 +1295,7 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         periodic = [d for d, key in ((y_d, "y_coord_boundary"), (x_d, "x_coord_boundary"))
                     if kwargs.get(key, "reflect") in ("periodic", "wrap")]
     wind = mark_periodic(wind.copy(), periodic)
-    derivative_scheme = kwargs.get("horizontal_derivative", "fd2")
+    derivative_scheme = kwargs.get("horizontal_derivative", None) or "compact6"
     wind = mark_horizontal_derivative(wind, derivative_scheme)
     # A requested derivative change must not silently reuse model/FD2 divergence.
     if derivative_scheme != "fd2":

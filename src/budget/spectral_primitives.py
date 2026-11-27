@@ -565,6 +565,36 @@ def dc_component(spectrum: xr.DataArray) -> xr.DataArray:
     return dc.drop_vars([c for c in ("ky", "kx", "nx_grid") if c in dc.coords])
 
 
+def taper_bounded(field: xr.DataArray, dims) -> xr.DataArray:
+    """The field tapered along each of ``dims`` (the window of SPECTRAL_CFG["taper"] for that
+    axis, DPSS by default), rescaled so that its mean square is kept, with the axes marked
+    periodic: mean + W (f - mean) / rms(W), the mean taken with weights W².
+
+    On a bounded axis the FFT treats the domain as periodic, so the jump between the two ends
+    leaks into every wavenumber of the energy spectra; the tapered field goes to zero at both
+    ends and has no jump. The tapered field is periodic, so the Helmholtz split of a tapered wind
+    is exact (RKE + DKE = HKE in every mode). The cost is the resolution of the window: each
+    mode is spread over the width of its transform (a few of the lowest shells for DPSS with
+    NW = 2.5), and the mean square is weighted towards the centre of the domain.
+    """
+    y_dim, x_dim = get_spatial_dims(field)
+    taper_cfg = SPECTRAL_CFG.get("taper", {})
+    weight = xr.DataArray(1.0)
+    for dim in dims:
+        spec = taper_cfg.get("y" if dim == y_dim else "x", "dpss")
+        window = _make_taper(field.sizes[dim], spec)
+        window = window / np.sqrt(np.mean(window ** 2))
+        weight = weight * xr.DataArray(window, dims=dim, coords={dim: field[dim]})
+    spatial = (y_dim, x_dim)
+    w2 = (weight ** 2).broadcast_like(field.isel({d: 0 for d in field.dims if d not in spatial},
+                                                 drop=True))
+    mean = (field * w2).sum(spatial) / w2.sum(spatial)
+    out = mean + weight * (field - mean)
+    for dim in dims:
+        out = out.assign_coords({dim: (dim, field[dim].values, dict(field[dim].attrs, periodic=1))})
+    return out.transpose(*field.dims)
+
+
 def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include_dc=False,
                nx: int | None = None):
     """

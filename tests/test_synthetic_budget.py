@@ -25,7 +25,15 @@ import budget.spectral_primitives as sp  # noqa: E402
 from budget.budget import (nonlinear_hke_transfer_flux, nonlinear_hke_transfer_invariant,  # noqa: E402
                            nonlinear_vke_transfer, nonlinear_ape_transfer, turbulent_hke_flux,
                            vertical_gradient_flux, divergence_hke)
-from budget.inter_scale_transfers import inter_scale_kinetic_energy_transfer  # noqa: E402
+from budget.inter_scale_transfers import inter_scale_kinetic_energy_transfer as _transfer  # noqa: E402
+
+
+def inter_scale_kinetic_energy_transfer(data, **kwargs):
+    """The physical-space transfer with FD2 derivatives unless a test selects another scheme:
+    these tests compare with FD2 closed forms or pass FD2 divergences, which compact6 (the
+    default) rejects so as not to mix operators."""
+    kwargs.setdefault("horizontal_derivative", "fd2")
+    return _transfer(data, **kwargs)
 from budget.numeric_tools import (horizontal_divergence, relative_vorticity,  # noqa: E402
                                   horizontal_advection, stack_vector)
 from budget.spectral_primitives import isotropize, vector_cross_spectrum, dc_component  # noqa: E402
@@ -84,9 +92,11 @@ def _random_3d_fields(seed=3, n=40, nz=33, L=400e3, H=40e3, w_amp=0.05, m_max=4.
     return da(field()), da(field()), da(field(w_amp)), da(field(0.5)), dx
 
 
-def _shell_sum(da, dx):
-    """Sum of a 2-D spectrum over all wavenumbers (including k = 0)."""
-    return isotropize(da, dx, dx, cumulative=False, include_dc=True).sum("wavenumber")
+def _shell_sum(da, dx, corners=False):
+    """Sum of a 2-D spectrum over the shells, k = 0 included: inside the Nyquist circle, or
+    with ``corners`` over every mode of the grid (where Parseval's relation holds exactly)."""
+    return isotropize(da, dx, dx, cumulative=False, include_dc=True,
+                      nyquist=not corners).sum("wavenumber")
 
 
 def _interior(da):
@@ -586,7 +596,8 @@ def test_default_detrend_keeps_the_split_exact():
             total = nonlinear_hke_transfer_flux(u, v, w, conservative=True)
             lf = lateral_hke_flux(u, v)
             scale = float(np.abs(isotropize(total - lf, dx, dx, cumulative=True)).max())
-            res[detrend] = float(np.abs(_shell_sum(total - lf, dx)).max()) / scale
+            # every mode: the ramp puts energy into the corners beyond the Nyquist circle
+            res[detrend] = float(np.abs(_shell_sum(total - lf, dx, corners=True)).max()) / scale
         print(f"  detrend {detrend:8s}: max_z |sum_k interior| / max|Pi_int| = {res[detrend]:.1e}")
     assert res["constant"] < 1e-12 and res["errico"] > 1e-3, res
 
@@ -643,31 +654,39 @@ def test_compute_budget_lateral_flux_at_k0():
                      "pressure": pres, "density": pres / (287.0 * 240.0)})
     names = (("lf_hke", "lf0_hke"), ("lf_vke", "lf0_vke"), ("lf_ape", "lf0_ape"),
              ("lf_pres", "lf0_pres"))
-    out = {}
-    for axes in (["x", "y"], []):
-        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
-                                                      transfer_form="conservative",
-                                                      periodic_axes=axes, rechunk_spatial=False))
-        out[str(axes)] = compute_budget(ds, cfg).compute()
-    per, bnd = out["['x', 'y']"], out["[]"]
-    for lf, lf0 in names:
-        assert "wavenumber" not in bnd[lf0].dims
-        assert bnd[lf0].attrs["standard_name"] == _BUDGET_META[lf0][0]
-        scale = max(float(np.abs(bnd[lf]).max()), float(np.abs(bnd[lf0]).max()))
-        r_per = float(np.abs(per[lf0]).max()) / scale
-        size = float(np.abs(bnd[lf0]).max()) / scale
-        print(f"  {lf0}: max |periodic| = {r_per:.1e}, max |bounded| = {size:.2f} (of max|{lf}|, |{lf0}|)")
-        assert r_per < 1e-10, (lf0, r_per)
-        if lf0 == "lf0_hke":
-            assert size > 1e-2, (lf0, size)
-    direct = lateral_hke_flux(ds.u, ds.v)                   # bounded: coordinates not marked
-    scale = float(np.abs(bnd.lf_hke).max())
-    err0 = float(np.abs(bnd.lf0_hke - dc_component(direct)).max()) / scale
-    err_sum = float(np.abs(bnd.lf_hke.isel(wavenumber=0) + bnd.lf0_hke
-                           - _shell_sum(direct, dx)).max()) / scale
-    print(f"  bounded: |lf0_hke - L_h(0)| = {err0:.1e}, "
-          f"|lf_hke(k_min) + lf0_hke - sum_k L_h| = {err_sum:.1e} (of max|lf_hke|)")
-    assert err0 < 1e-12 and err_sum < 1e-12, (err0, err_sum)
+    from budget.numeric_tools import mark_horizontal_derivative
+    for scheme in ("fd2", "compact6"):
+        out = {}
+        for axes in (["x", "y"], []):
+            cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                          transfer_form="conservative",
+                                                          periodic_axes=axes, rechunk_spatial=False,
+                                                          horizontal_derivative=scheme))
+            out[str(axes)] = compute_budget(ds, cfg).compute()
+        per, bnd = out["['x', 'y']"], out["[]"]
+        for lf, lf0 in names:
+            assert "wavenumber" not in bnd[lf0].dims
+            assert bnd[lf0].attrs["standard_name"] == _BUDGET_META[lf0][0]
+            scale = max(float(np.abs(bnd[lf]).max()), float(np.abs(bnd[lf0]).max()))
+            r_per = float(np.abs(per[lf0]).max()) / scale
+            size = float(np.abs(bnd[lf0]).max()) / scale
+            print(f"  {scheme:8s} {lf0}: max |periodic| = {r_per:.1e}, max |bounded| = {size:.1e}"
+                  f" (of max|{lf}|, |{lf0}|)")
+            assert r_per < 1e-10, (scheme, lf0, r_per)
+            if lf0 == "lf0_hke":
+                # the fields are periodic in the data, so the net import through the edges is
+                # nearly zero: what lf0_hke shows is mostly the error of the end stencils, about
+                # 200 times smaller with compact6's sixth-order closures than with FD2's
+                assert size > (1e-2 if scheme == "fd2" else 1e-5), (scheme, lf0, size)
+        m = mark_horizontal_derivative(ds[["u", "v"]], scheme)   # bounded: periodicity not marked
+        direct = lateral_hke_flux(m.u, m.v)
+        scale = float(np.abs(bnd.lf_hke).max())
+        err0 = float(np.abs(bnd.lf0_hke - dc_component(direct)).max()) / scale
+        err_sum = float(np.abs(bnd.lf_hke.isel(wavenumber=0) + bnd.lf0_hke
+                               - _shell_sum(direct, dx)).max()) / scale
+        print(f"  {scheme:8s} bounded: |lf0_hke - L_h(0)| = {err0:.1e}, "
+              f"|lf_hke(k_min) + lf0_hke - sum_k L_h| = {err_sum:.1e} (of max|lf_hke|)")
+        assert err0 < 1e-12 and err_sum < 1e-12, (scheme, err0, err_sum)
 
 
 def test_example_plot_budget():
@@ -1011,26 +1030,30 @@ def test_compute_budget_lateral_split():
     pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
     ds = xr.Dataset({"u": 10 * u + 20.0, "v": 10 * v, "w": w, "theta": theta, "pressure": pres,
                      "density": pres / (287.0 * 240.0)})
+    from budget.numeric_tools import mark_horizontal_derivative
     lf_names = ("lf_hke", "lf_vke", "lf_ape", "lf_pres")
-    out = {}
-    for axes in (["x", "y"], []):
-        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
-                                                      transfer_form="conservative",
-                                                      periodic_axes=axes, rechunk_spatial=False))
+    for scheme in ("fd2", "compact6"):
+        out = {}
+        for axes in (["x", "y"], []):
+            cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                          transfer_form="conservative",
+                                                          periodic_axes=axes, rechunk_spatial=False,
+                                                          horizontal_derivative=scheme))
+            with _Spectral(False, None):
+                out[str(axes)] = compute_budget(ds, cfg).compute()
+        per, bnd = out["['x', 'y']"], out["[]"]
+        for k in lf_names:
+            assert per[k].attrs["standard_name"] == _BUDGET_META[k][0]
+            r = float(np.abs(per[k]).max() / np.abs(bnd[k]).max())
+            print(f"  {scheme:8s} {k}: max |periodic| / max |bounded| = {r:.1e}")
+            assert r < 1e-10, (scheme, k, r)
+        m = mark_horizontal_derivative(ds, scheme)                # bounded: periodicity not marked
         with _Spectral(False, None):
-            out[str(axes)] = compute_budget(ds, cfg).compute()
-    per, bnd = out["['x', 'y']"], out["[]"]
-    for k in lf_names:
-        assert per[k].attrs["standard_name"] == _BUDGET_META[k][0]
-        r = float(np.abs(per[k]).max() / np.abs(bnd[k]).max())
-        print(f"  {k}: max |periodic| / max |bounded| = {r:.1e}")
-        assert r < 1e-10, (k, r)
-    with _Spectral(False, None):
-        full = iso(nonlinear_hke_transfer_flux(ds.u, ds.v, ds.w, conservative=True), dx, dx,
-                   cumulative=True)
-    err = float(np.abs(bnd.pi_nke + bnd.lf_hke - full).max() / np.abs(full).max())
-    print(f"  bounded: max |pi_nke + lf_hke - full transfer| / max |full| = {err:.1e}")
-    assert err < 1e-12
+            full = iso(nonlinear_hke_transfer_flux(m.u, m.v, m.w, conservative=True), dx, dx,
+                       cumulative=True)
+        err = float(np.abs(bnd.pi_nke + bnd.lf_hke - full).max() / np.abs(full).max())
+        print(f"  {scheme:8s} bounded: max |pi_nke + lf_hke - full transfer| / max |full| = {err:.1e}")
+        assert err < 1e-12, (scheme, err)
 
 
 # ------------------------------------------------------------------------------------------------

@@ -31,7 +31,8 @@ class ComputeConfig:
     # test, see budget.resolve_periodic_axes), or a list ("x", "y"; [] = none); a global
     # longitude always is
     periodic_axes: list[str] | str | None = None
-    horizontal_derivative: str = "fd2"  # or compact6 (uniform horizontal axes only)
+    # horizontal derivatives: "compact6" (default; uniform horizontal axes with >= 7 points) or "fd2"
+    horizontal_derivative: str = "compact6"
     shape_parameter: float = 1.0  # Shape parameter p for the mollifier filter
     # scale_transfer: generalized transfer D*_ell = D_ell - C_ell + V_ell, the counterpart of the
     # flux-form spectral transfer (see inter_scale_transfers.transfer_correction)
@@ -44,6 +45,12 @@ class ComputeConfig:
     # (False: bins extend to the grid corner, so sums include every mode), and add a k = 0 bin
     nyquist_cutoff: bool = True
     include_k0: bool = False
+    # spectral_budget energy spectra (hke, rke, dke, vke, ape) on bounded axes: "taper" = of the
+    # fields tapered (DPSS), "none" = as they are
+    spectra_extension: str = "taper"
+    # rke and dke: "helmholtz" = Fourier projection of the wind (RKE + DKE = HKE in every mode),
+    # "proxy" = spectra of vorticity and divergence over 2 k² (carry the derivative's response)
+    energy_split: str = "helmholtz"
     rechunk_spatial: bool = False  # ensure (y,x) are single chunks before FFTs
     # Dask scheduler: "threads", "distributed", or None = automatic ("distributed" under SLURM,
     # "threads" otherwise). See README "Choosing a scheduler" for the measurements behind this.
@@ -185,6 +192,14 @@ def apply_overrides(cfg, args):
         val = _get(args, key)
         if val is not None:
             _set_nested(cfg, ["compute", key], bool(val))
+
+    se = _get(args, "spectra_extension")
+    if se is not None:
+        _set_nested(cfg, ["compute", "spectra_extension"], str(se))
+
+    es = _get(args, "energy_split")
+    if es is not None:
+        _set_nested(cfg, ["compute", "energy_split"], str(es))
 
     rs = _get(args, "rechunk_spatial")
     if rs is not None:

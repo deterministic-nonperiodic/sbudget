@@ -12,8 +12,9 @@ from .numeric_tools import mark_periodic, mark_horizontal_derivative
 from .grid_utils import resolve_periodic_axes
 from .numeric_tools import horizontal_divergence, relative_vorticity
 from .spectral_primitives import horizontal_wavenumber_magnitude, isotropize, dc_component
+from .spectral_primitives import horizontal_wavenumbers
 from .spectral_primitives import scalar_spectrum, scalar_cross_spectrum, vector_cross_spectrum
-from .spectral_primitives import SPECTRAL_CFG
+from .spectral_primitives import SPECTRAL_CFG, taper_bounded
 from .thermodynamics import hydrostatic_exner_function, reference_time_derivative
 from .thermodynamics import potential_temperature, exner_function, density, lorenz_parameter
 from .vertical import (is_lorenz_staggered, interp_full_to_half, diff_full_to_half,
@@ -31,9 +32,11 @@ _BUDGET_META = {
     "hke": ("horizontal_kinetic_energy_spectrum",
             "Spectrum of horizontal kinetic energy per unit mass", "m**2 / s**2"),
     "rke": ("rotational_kinetic_energy_spectrum",
-            "Derivative-based rotational kinetic energy proxy per unit mass", "m**2 / s**2"),
+            "Rotational kinetic energy per unit mass (Helmholtz split of the wind, or the "
+            "derivative-based proxy; see the attribute energy_split)", "m**2 / s**2"),
     "dke": ("divergent_kinetic_energy_spectrum",
-            "Derivative-based divergent kinetic energy proxy per unit mass", "m**2 / s**2"),
+            "Divergent kinetic energy per unit mass (Helmholtz split of the wind, or the "
+            "derivative-based proxy; see the attribute energy_split)", "m**2 / s**2"),
     "vke": ("vertical_kinetic_energy_spectrum",
             "Spectrum of vertical kinetic energy per unit mass", "m**2 / s**2"),
     "ape": ("available_potential_energy_spectrum",
@@ -229,6 +232,33 @@ def rotational_kinetic_energy_spectra(vorticity: xr.DataArray, dx: float, dy: fl
     rke = (0.5 * rke / k2.where(k2 > 0)).where(k2 > 0, 0.0)
 
     return rke.rename(name)
+
+
+def helmholtz_kinetic_energy_spectra(u: xr.DataArray, v: xr.DataArray, dx: float, dy: float,
+                                     names=("rke", "dke")) -> tuple[xr.DataArray, xr.DataArray]:
+    """Exact Helmholtz split of HKE on a periodic domain: the divergent part of each Fourier mode
+    is its projection on k, the rotational part the rest,
+
+        DKE = ½ |k·û|² / k²,   RKE = ½ |k × û|² / k²,   k > 0; DC = 0,
+
+    from the spectra and co-spectrum of u and v (|k·û|² = kx²|û|² + ky²|v̂|² + 2 kx ky Re(û* v̂)),
+    so that, with the weighting of kinetic_energy_spectra, RKE + DKE = HKE in every mode with
+    k > 0. No derivative is taken, so there is no stencil response. Exact only along periodic
+    axes: on a bounded axis the edge jump leaks into both parts.
+    """
+    s_uu, s_vv = scalar_spectrum(u), scalar_spectrum(v)
+    c_uv = scalar_cross_spectrum(u, v)
+    nx, ny = int(s_uu["nx_grid"]), s_uu.sizes["ky"]
+    kx1, ky1 = horizontal_wavenumbers(nx, ny, dx, dy)
+    kx, ky = xr.DataArray(kx1, dims=("kx",)), xr.DataArray(ky1, dims=("ky",))
+    k2 = ky ** 2 + kx ** 2
+    cross = 2.0 * kx * ky * c_uv
+    dke = 0.5 * (kx ** 2 * s_uu + ky ** 2 * s_vv + cross)
+    rke = 0.5 * (kx ** 2 * s_vv + ky ** 2 * s_uu - cross)
+    rke, dke = ((p / k2.where(k2 > 0)).where(k2 > 0, 0.0).transpose(*s_uu.dims)
+                for p in (rke, dke))
+    return (_set_budget_metadata(rke.rename(names[0]), names[0]),
+            _set_budget_metadata(dke.rename(names[1]), names[1]))
 
 
 @budget_metadata
@@ -857,7 +887,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     for d, (ratio, status) in report.items():
         print(f"[budget] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     ds = mark_periodic(ds.copy(), periodic)
-    derivative_scheme = getattr(cfg.compute, "horizontal_derivative", "fd2")
+    derivative_scheme = getattr(cfg.compute, "horizontal_derivative", None) or "compact6"
     ds = mark_horizontal_derivative(ds, derivative_scheme)
 
     # Get wind field, variable names are normalized to logical names.
@@ -937,25 +967,52 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         return isotropize(spectrum, dx, dy, nyquist=nyquist_cutoff, cumulative=cumulative,
                           include_dc=include_k0)
 
-    # --- spectra: 2D HKE, RKE, and DKE and isotropic 1D ---
-    hke_2d = kinetic_energy_spectra(u, v, name="hke")
-    hke_1d = _iso(hke_2d, dx, dy, cumulative=False)  # non-cumulative HKE spectra
+    # --- energy spectra on bounded axes (spectra_extension): the jump between the two ends of a
+    # bounded axis leaks into every wavenumber of HKE, VKE and APE.
+    #   "taper" (default): fields tapered along the bounded axes (taper_bounded; DPSS), which
+    #       makes them periodic;
+    #   "none": the fields as they are.
+    # Only the energy spectra: the budget terms are not tapered, so that their sums over k remain
+    # the domain integrals of the original fields.
+    spectra_extension = str(getattr(cfg.compute, "spectra_extension", "taper") or "none")
+    if spectra_extension not in ("taper", "none"):
+        raise ValueError(f"spectra_extension must be 'taper' or 'none', not {spectra_extension!r}")
+    treated = ([d for d in (y_dim, x_dim) if d not in periodic]
+               if spectra_extension == "taper" else [])
+    if treated:
+        print(f"[budget] energy spectra of fields tapered along {', '.join(treated)}")
+        u_e, v_e, w_e, theta_e = (taper_bounded(f, treated) for f in (u, v, w, theta_prime))
+    else:
+        u_e, v_e, w_e, theta_e = u, v, w, theta_prime
 
-    # wavenumber kappa² = k² + l² [m**-2]
-    # RKE and DKE spectra
-    rke_2d = rotational_kinetic_energy_spectra(vorticity, dx, dy)
-    rke_1d = _iso(rke_2d, dx, dy, cumulative=False)
+    def _iso_energy(spectrum):
+        return isotropize(spectrum, dx, dy, nyquist=nyquist_cutoff, include_dc=include_k0)
 
-    dke_2d = divergent_kinetic_energy_spectra(divergence, dx, dy)
-    dke_1d = _iso(dke_2d, dx, dy, cumulative=False)
+    # --- spectra: 2D HKE, RKE, and DKE and isotropic 1D (not cumulative) ---
+    hke_1d = _iso_energy(kinetic_energy_spectra(u_e, v_e, name="hke"))
 
-    # --- spectra: 2D VKE and isotropic 1D ---
-    vke_2d = vertical_kinetic_energy_spectra(w, name="vke")
-    vke_1d = _iso(vke_2d, dx, dy, cumulative=False)  # non-cumulative VKE spectra
+    # RKE and DKE (energy_split):
+    #   "helmholtz" (default): each Fourier mode of the wind split into its projection on k
+    #       (divergent) and the rest (rotational), so RKE + DKE = HKE in every mode. The fields
+    #       of the spectra are periodic on every axis (periodic, or tapered above);
+    #   "proxy": spectra of vorticity and divergence divided by 2 kappa², kappa² = k² + l²,
+    #       which carry the response of the horizontal derivative (RKE + DKE < HKE near the
+    #       grid scale, by sin²(k dx)/(k dx)² for FD2).
+    energy_split = str(getattr(cfg.compute, "energy_split", "helmholtz") or "helmholtz")
+    if energy_split not in ("helmholtz", "proxy"):
+        raise ValueError(f"energy_split must be 'helmholtz' or 'proxy', not {energy_split!r}")
+    if energy_split == "helmholtz":
+        rke_2d, dke_2d = helmholtz_kinetic_energy_spectra(u_e, v_e, dx, dy)
+    else:
+        vorticity_e, divergence_e = ((relative_vorticity(u_e, v_e), horizontal_divergence(u_e, v_e))
+                                     if treated else (vorticity, divergence))
+        rke_2d = rotational_kinetic_energy_spectra(vorticity_e, dx, dy)
+        dke_2d = divergent_kinetic_energy_spectra(divergence_e, dx, dy)
+    rke_1d, dke_1d = _iso_energy(rke_2d), _iso_energy(dke_2d)
 
-    # --- spectra: 2D APE and isotropic 1D ---
-    ape_2d = available_potential_energy_spectra(theta_prime, gamma, name="ape")
-    ape_1d = _iso(ape_2d, dx, dy, cumulative=False)  # non-cumulative APE spectra
+    # --- spectra: VKE and APE ---
+    vke_1d = _iso_energy(vertical_kinetic_energy_spectra(w_e, name="vke"))
+    ape_1d = _iso_energy(available_potential_energy_spectra(theta_e, gamma, name="ape"))
 
     # ----- Calculate nonlinear spectral transfer → π(HKE) -----
     # "conservative" (default; skew-symmetric, sums to zero on periodic axes) | "flux" | "invariant"
@@ -1129,6 +1186,9 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         "horizontal_derivative": derivative_scheme,
         "horizontal_derivative_boundary": "cyclic or explicit sixth-order ends" if derivative_scheme == "compact6" else "second-order",
         "periodic_axes": ",".join(sorted(periodic)) or "none",
+        "energy_spectra_extension": spectra_extension if treated else "none",
+        "energy_spectra_treated_axes": ",".join(treated) or "none",
+        "energy_split": energy_split,
         "spectral_detrend": str(SPECTRAL_CFG["detrend"]["type"]),
         "spectral_taper": int(bool(SPECTRAL_CFG["taper"]["enabled"])),
     })
