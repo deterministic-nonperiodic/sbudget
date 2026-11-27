@@ -290,7 +290,9 @@ def _errico_detrend(da: xr.DataArray, dims) -> xr.DataArray:
 def weighted_mean(field: xr.DataArray, weights: xr.DataArray) -> xr.DataArray:
     """Mean of ``field`` over its horizontal dimensions with ``weights`` (broadcast to them)."""
     dims = get_spatial_dims(field)
-    w = weights.broadcast_like(field.isel({d: slice(None) for d in dims}))
+    # broadcast to the horizontal plane only: broadcast to the whole field, Dask would embed a
+    # full-size copy of the weights in the graph of every spectrum
+    w = weights.broadcast_like(field.isel({d: 0 for d in field.dims if d not in dims}, drop=True))
     return (field * w).sum(dims) / w.sum(dims)
 
 
