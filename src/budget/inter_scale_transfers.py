@@ -12,6 +12,7 @@ from .constants import earth_radius, epsilon
 from .grid_utils import resolve_periodic_axes, scale_increments
 from .memory_manager import CacheManager, ensure_optimal_chunking, get_current_worker_count
 from .numeric_tools import horizontal_divergence, mark_periodic, vertical_derivative, mark_horizontal_derivative
+from .numeric_tools import domain_mean
 
 
 # --------------------------------------------------------------------------------------------------
@@ -1313,12 +1314,13 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     generalized = divergence_correction or vertical_advection
 
     # Perturbation frame: remove the level-mean horizontal wind (D_ℓ is unchanged; C_ℓ, V_ℓ and
-    # the flux-form spectral transfer are not Galilean invariant). Given dzu, dzv must then be
-    # derivatives of the perturbation (the reader removes the mean before differentiating).
+    # the flux-form spectral transfer are not Galilean invariant). The mean is the area mean
+    # (cos(lat)-weighted on lon-lat grids, domain_mean), the one the spectra keep at k = 0.
+    # Given dzu, dzv must then be derivatives of the perturbation (the reader removes the mean
+    # before differentiating).
     if bool(kwargs.get("perturbation", False)):
-        y_d, x_d = get_spatial_dims(wind)
-        wind = wind.assign(u=wind["u"] - wind["u"].mean((y_d, x_d)),
-                           v=wind["v"] - wind["v"].mean((y_d, x_d)))
+        wind = wind.assign(u=wind["u"] - domain_mean(wind["u"]),
+                           v=wind["v"] - domain_mean(wind["v"]))
 
     correction_fields = _correction_inputs(wind, velocity_vars, divergence_correction,
                                            vertical_advection, kwargs) if generalized else {}

@@ -2062,6 +2062,39 @@ def test_correction_geographic_grid():
     assert ratio > 1e-3
 
 
+def test_perturbation_frame_area_mean_on_geographic_grid():
+    """On a lon-lat grid the perturbation frame removes the area (cos(lat)-weighted) mean of the
+    wind, the mean the spectra keep at k = 0: perturbation=True equals the ground-frame transfer
+    of the wind minus that mean, and differs from the wind minus the plain mean."""
+    from budget.numeric_tools import domain_mean
+    lon = xr.DataArray(np.arange(0.0, 16.0, 0.25), dims="lon", name="lon",
+                       attrs={"units": "degrees_east", "standard_name": "longitude"})
+    lat = xr.DataArray(np.arange(20.0, 50.0, 0.25), dims="lat", name="lat",
+                       attrs={"units": "degrees_north", "standard_name": "latitude"})
+    rng = np.random.default_rng(29)
+    shape = (3, lat.size, lon.size)
+    LON, LAT = np.meshgrid(np.deg2rad(lon.values), np.deg2rad(lat.values))
+    wave = lambda: sum(rng.normal() * np.cos(kx * LON * 20 + ky * LAT * 20 + rng.uniform(0, 6))
+                       for kx, ky in rng.integers(1, 4, (6, 2)))
+    co = {"z": [0.0, 1.0, 2.0], "lat": lat, "lon": lon}
+    da = lambda a: xr.DataArray(np.broadcast_to(a, shape).astype(np.float64),
+                                dims=("z", "lat", "lon"), coords=co)
+    # a mean wind that varies with latitude: the weighted and plain means differ
+    ds = xr.Dataset({"u": da(5 + 0.2 * np.rad2deg(LAT) + wave()), "v": da(wave())})
+    kw = dict(scales=np.array([80e3, 150e3]), allow_rechunk=False, divergence_correction=True)
+    pert = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw)
+    weighted = ds.assign(u=ds.u - domain_mean(ds.u), v=ds.v - domain_mean(ds.v))
+    plain = ds.assign(u=ds.u - ds.u.mean(("lat", "lon")), v=ds.v - ds.v.mean(("lat", "lon")))
+    ref_w = inter_scale_kinetic_energy_transfer(weighted, **kw)
+    ref_p = inter_scale_kinetic_energy_transfer(plain, **kw)
+    key = "energy_transfer_generalized"
+    scale = float(np.abs(ref_w[key]).max())
+    err_w = float(np.abs(pert[key] - ref_w[key]).max()) / scale
+    err_p = float(np.abs(pert[key] - ref_p[key]).max()) / scale
+    print(f"  lon-lat perturbation frame: vs weighted mean {err_w:.1e}, vs plain mean {err_p:.1e}")
+    assert err_w < 1e-12 and err_p > 1e-6, (err_w, err_p)
+
+
 def test_correction_independent_of_chunking():
     """Blocks of one plane (chunked in time and z, with and without automatic rechunking) give
     bitwise the same D_ell and D*_ell as one block."""
