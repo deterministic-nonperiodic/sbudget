@@ -424,6 +424,18 @@ def truncate(spectrum, truncation_scale=None):
 # Spectra (scalar / cross / vector) with pre-FFT weighting (unchanged API)
 # --------------------------------------------------------------------------------------------------
 
+def _add_at_dc(power: xr.DataArray, mean_product: xr.DataArray, ny: int) -> xr.DataArray:
+    """power plus mean_product at k = 0 (kx index 0, ky index ny // 2 of the shifted axis).
+
+    Always added, also when it is zero: testing it first (mean_product.any()) would compute the
+    whole field on a Dask array while the graph is built, once per spectrum.
+    """
+    mask = np.zeros((power.sizes["ky"], power.sizes["kx"]), dtype=bool)
+    mask[ny // 2, 0] = True
+    mask = xr.DataArray(mask, dims=("ky", "kx"))
+    return power + mean_product.where(mask, other=0.0)
+
+
 def scalar_spectrum(field: xr.DataArray) -> xr.DataArray:
     """Return 2-D power spectrum |F(k)|^2 over the last two spatial axes.
 
@@ -466,18 +478,8 @@ def scalar_spectrum(field: xr.DataArray) -> xr.DataArray:
     if "ky" not in power.dims or "kx" not in power.dims:
         power = power.rename({dims[0]: "ky", dims[1]: "kx"})
 
-    # Restore field mean in case detrended fields
-    mean_product = mu_removed * mu_removed
-    if mean_product.any():
-        # Identify the coordinate values for k=0
-        kx_dc = power['kx'].values[0]
-        ky_dc = power['ky'].values[ny // 2]  # Use the middle index for the shifted axis
-
-        # create DC index mask
-        kdc_mask = (power['kx'] == kx_dc) & (power['ky'] == ky_dc)
-
-        # Add the mean
-        power = power + mean_product.where(kdc_mask, other=0.0)
+    # Restore the field mean removed by the detrending at k = 0 (zero without detrending)
+    power = _add_at_dc(power, mu_removed * mu_removed, ny)
 
     # the rFFT length nx // 2 + 1 does not tell an odd nx from the even nx - 1: keep it
     return power.assign_coords(nx_grid=nx)
@@ -527,18 +529,8 @@ def scalar_cross_spectrum(field1: xr.DataArray, field2: xr.DataArray) -> xr.Data
     if "ky" not in power.dims or "kx" not in power.dims:
         power = power.rename({dims[0]: "ky", dims[1]: "kx"})
 
-    # Restore field mean in case detrended fields
-    mean_product = mu_removed_1 * mu_removed_2
-    if mean_product.any():
-        # Identify the coordinate values for k=0
-        kx_dc = power['kx'].values[0]
-        ky_dc = power['ky'].values[ny // 2]  # Use the middle index for the shifted axis
-
-        # create DC index mask
-        kdc_mask = (power['kx'] == kx_dc) & (power['ky'] == ky_dc)
-
-        # Add the mean
-        power = power + mean_product.where(kdc_mask, other=0.0)
+    # Restore the field means removed by the detrending at k = 0 (zero without detrending)
+    power = _add_at_dc(power, mu_removed_1 * mu_removed_2, ny)
 
     # the rFFT length nx // 2 + 1 does not tell an odd nx from the even nx - 1: keep it
     return power.assign_coords(nx_grid=nx)
