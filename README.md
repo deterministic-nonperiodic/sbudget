@@ -263,9 +263,10 @@ What the terms do:
 Checks to run on your own output:
 
 1. `pi_*` at the lowest wavenumber plus `mf_*` is close to zero. The remainder is the modes
-   beyond the Nyquist circle, a few percent at most on strongly anisotropic grids, and zero with
-   `nyquist_cutoff: false`. A larger remainder means the spectra do not satisfy Parseval's
-   theorem (end-point detrending or a taper).
+   beyond the Nyquist circle, a few percent at most on strongly anisotropic grids, and zero to
+   round-off with `nyquist_cutoff: false`: about 1e-15 of the transfer with the default
+   `precision: float64`, about 1e-8 with `precision: float32`. A larger remainder means the
+   spectra do not satisfy Parseval's theorem (end-point detrending or a taper).
 2. On periodic axes, `lf_*` and `lf0_*` are zero.
 3. `pi_* + lf_*` is the transfer before the split, as in a code without lateral fluxes.
 4. `lf_*` at the lowest wavenumber plus `lf0_*` is the flux through the side boundaries, except

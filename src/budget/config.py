@@ -51,6 +51,9 @@ class ComputeConfig:
     # rke and dke: "helmholtz" = Fourier projection of the wind (RKE + DKE = HKE in every mode),
     # "proxy" = spectra of vorticity and divergence over 2 k² (carry the derivative's response)
     energy_split: str = "helmholtz"
+    # floating-point type of the fields: "float64" (default; the budget closes to double-precision
+    # round-off) or "float32" (half the memory; closure to ~1e-8)
+    precision: str = "float64"
     rechunk_spatial: bool = False  # ensure (y,x) are single chunks before FFTs
     # Dask scheduler: "threads", "distributed", or None = automatic ("distributed" under SLURM,
     # "threads" otherwise). See README "Choosing a scheduler" for the measurements behind this.
@@ -200,6 +203,10 @@ def apply_overrides(cfg, args):
     es = _get(args, "energy_split")
     if es is not None:
         _set_nested(cfg, ["compute", "energy_split"], str(es))
+
+    pr = _get(args, "precision")
+    if pr is not None:
+        _set_nested(cfg, ["compute", "precision"], str(pr))
 
     rs = _get(args, "rechunk_spatial")
     if rs is not None:

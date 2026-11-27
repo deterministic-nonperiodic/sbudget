@@ -310,10 +310,10 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
         pi = _interior(out[k].sortby("z"))
         err = float(np.abs(pi.isel(wavenumber=0)).max() / np.abs(pi).max())
         print(f"  CLI {k}: max_z |Pi(k_min)| / max|Pi| = {err:.1e}")
-        assert err < 1e-3, (k, err)     # float32 storage: theta' ~ 1 K on 250 K
+        assert err < 1e-10, (k, err)    # float64 arithmetic (precision default)
     expected = {"cumulative": 1, "nyquist_cutoff": 1, "include_k0": 0,
                 "transfer_form": "conservative", "periodic_axes": "x,y",
-                "horizontal_derivative": "compact6"}
+                "horizontal_derivative": "compact6", "precision": "float64"}
     assert all(out.attrs.get(k) == v for k, v in expected.items()), out.attrs
     # the binning flags reach the computation
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--periodic-axes", "x,y",
@@ -325,6 +325,36 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
     assert out_k0.sizes["wavenumber"] > out.sizes["wavenumber"] + 1
     print(f"  CLI attributes {expected}; --no-nyquist-cutoff --include-k0: "
           f"{out_k0.sizes['wavenumber']} bins from k = 0 (default {out.sizes['wavenumber']})")
+
+
+def test_reader_precision(tmp_path=None):
+    """open_dataset promotes the fields to float64 by default (also those stored as float32),
+    and keeps float32 with compute.precision = float32."""
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    from budget.io_utils import open_dataset
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    u, v, w, th, dx = _random_3d_fields(seed=5, n=16, w_amp=1.0)
+    zf = u.z.values
+    theta = 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th
+    pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "theta": theta, "pres": pres})
+    ds = ds.expand_dims(time=[0.0]).astype("float32")
+    for k, units in (("z", "m"), ("u", "m s-1"), ("v", "m s-1"), ("w", "m s-1"), ("theta", "K"),
+                     ("pres", "Pa")):
+        ds[k].attrs["units"] = units
+    ds.to_netcdf(tmp / "f32.nc")
+    variables = {"u": "u", "v": "v", "w": "w", "theta": "theta", "pressure": "pres"}
+    for precision, expected in ((None, "float64"), ("float64", "float64"), ("float32", "float32")):
+        cfg = SimpleNamespace(input=SimpleNamespace(path=str(tmp / "f32.nc"), engine=None,
+                                                    dims=["z", "y", "x"]),
+                              compute=SimpleNamespace(mode="spectral_budget", precision=precision),
+                              variables=variables)
+        out = open_dataset(cfg)
+        dtypes = {k: str(out[k].dtype) for k in ("u", "v", "w", "theta", "pressure")}
+        assert set(dtypes.values()) == {expected}, (precision, dtypes)
+    print("  reader: float32 input -> float64 by default, float32 on request")
 
 
 def test_example_configs_load():

@@ -438,6 +438,10 @@ def main(argv: list[str] | None = None) -> None:
                            help="spectral_budget energy spectra (hke, rke, dke, vke, ape) on "
                                 "bounded axes: of the fields tapered (taper, default; DPSS) or "
                                 "as they are (none). The budget terms are never tapered.")
+    p_compute.add_argument("--precision", choices=["float64", "float32"],
+                           help="Floating-point type of the fields: float64 (default; the budget "
+                                "closes to double-precision round-off) or float32 (half the "
+                                "memory).")
     p_compute.add_argument("--energy-split", choices=["helmholtz", "proxy"],
                            help="rke and dke: Fourier projection of the wind (helmholtz, "
                                 "default; RKE + DKE = HKE in every mode) or spectra of "

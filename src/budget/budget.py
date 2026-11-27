@@ -1189,6 +1189,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         "energy_spectra_extension": spectra_extension if treated else "none",
         "energy_spectra_treated_axes": ",".join(treated) or "none",
         "energy_split": energy_split,
+        "precision": str(u.dtype),
         "spectral_detrend": str(SPECTRAL_CFG["detrend"]["type"]),
         "spectral_taper": int(bool(SPECTRAL_CFG["taper"]["enabled"])),
     })

@@ -164,8 +164,13 @@ def open_dataset(cfg, verbose=False) -> xr.Dataset:
         engine = getattr(cfg.input, "engine", None)
         ds = xr.open_mfdataset(p, chunks=initial_chunks, engine=engine)
 
-    # unify data type
-    ds = ds.astype("float32")
+    # unify data type: float64 by default, so that the budget closes to double-precision
+    # round-off (the interior transfers sum to zero to ~1e-15 of their size, against ~1e-8 with
+    # float32 arithmetic); compute.precision = "float32" halves the memory of the fields
+    precision = str(getattr(cfg.compute, "precision", None) or "float64")
+    if precision not in ("float64", "float32"):
+        raise ValueError(f"precision must be 'float64' or 'float32', not {precision!r}")
+    ds = ds.astype(precision)
 
     # Rename dataset variables to logical names used by the code
     rename = {}
