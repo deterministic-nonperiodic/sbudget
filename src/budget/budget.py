@@ -622,12 +622,12 @@ def conversion_ape(theta_mean: xr.DataArray, theta_prime: xr.DataArray, w: xr.Da
 #
 # Per unit mass, the advective tendency of X splits exactly into
 #     -(X, u·∇X + w ∂z X)_k = t_X + ∂z F_X + J_X + Div_X,
-# with the anelastic-departure divergence D = ∇·v + w ∂z ln ρ̄ (zero for anelastic flow) and
-#     Div_X = ½ (X, X D)_k,   J_X = F_X ∂z ln ρ̄   (J_A = F_A ∂z ln(ρ̄/γ) for APE).
+# with the anelastic-departure divergence χ_a = ∇·v + w ∂z ln ρ̄ (zero for anelastic flow) and
+#     Div_X = ½ (X, X χ_a)_k,   J_X = F_X ∂z ln ρ̄   (J_A = F_A ∂z ln(ρ̄/γ) for APE).
 # Then ∂z F_X + J_X = ρ̄⁻¹ ∂z(ρ̄ F_X) for HKE and VKE (γ ρ̄⁻¹ ∂z(ρ̄ F_A / γ) for APE), so the
 # density-weighted layer integrals of the HKE and VKE flux terms reduce to boundary fluxes ρ̄ F.
 # With reference_divergence = "pseudo_incompressible" the Div terms are taken relative to the
-# pseudo-incompressible divergence D* = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = D + w ∂z ln θ̄ instead (see
+# pseudo-incompressible divergence χ = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = χ_a + w ∂z ln θ̄ instead (see
 # pseudo_incompressible_regrouping).
 # --------------------------------------------------------------------------------------------------
 def _ddz_log_rho_mean(rho: xr.DataArray) -> xr.DataArray:
@@ -639,7 +639,7 @@ def anelastic_divergence(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                          divergence: xr.DataArray = None,
                          rho: xr.DataArray = None,
                          dzw: xr.DataArray = None) -> xr.DataArray:
-    """D = ∇·v + w ∂z ln ρ̄ = ρ̄⁻¹ ∇·(ρ̄ v). Without rho, returns the full 3-D divergence ∇·v.
+    """χ_a = ∇·v + w ∂z ln ρ̄ = ρ̄⁻¹ ∇·(ρ̄ v). Without rho, returns the full 3-D divergence ∇·v.
 
     ``dzw`` is ∂w/∂z on full levels; on Lorenz-staggered grids pass the compact difference of the
     native half-level w (vertical.diff_half_to_full). Otherwise it is the centred difference of w.
@@ -662,10 +662,10 @@ def anelastic_divergence(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_hke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                    divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_hke") -> xr.DataArray:
-    """Compressibility term of the HKE budget: ½(U, U D)_k.
+    """Compressibility term of the HKE budget: ½(U, U χ_a)_k.
 
-    With ``rho``, D is the anelastic-departure divergence ρ̄⁻¹∇·(ρ̄v), consistent with
-    J_h = F_h ∂z ln ρ̄. Without ``rho``, D = ∇·v and J_h must be omitted.
+    With ``rho``, χ_a is the anelastic-departure divergence ρ̄⁻¹∇·(ρ̄v), consistent with
+    J_h = F_h ∂z ln ρ̄. Without ``rho``, χ_a = ∇·v and J_h must be omitted.
     """
     wind = stack_vector(u, v, name="wind")
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
@@ -679,7 +679,7 @@ def divergence_hke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_vke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                    divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_vke") -> xr.DataArray:
-    """Compressibility term of the VKE budget: ½(w, w D)_k (see divergence_hke)."""
+    """Compressibility term of the VKE budget: ½(w, w χ_a)_k (see divergence_hke)."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_vke = 0.5 * scalar_cross_spectrum(w, w * div_d)
@@ -691,7 +691,7 @@ def divergence_vke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_ape(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray, theta_prime: xr.DataArray,
                    gamma: xr.DataArray, divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_ape") -> xr.DataArray:
-    """Compressibility term of the APE budget: ½γ(θ', θ' D)_k (see divergence_hke)."""
+    """Compressibility term of the APE budget: ½γ(θ', θ' χ_a)_k (see divergence_hke)."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_ape = 0.5 * gamma * scalar_cross_spectrum(theta_prime, theta_prime * div_d)
@@ -752,7 +752,7 @@ def nonconservative_adiabatic_ape(theta_prime: xr.DataArray, gamma: xr.DataArray
 # pressure work on HKE, -c_p (U, θ ∇h π')_k, splits exactly into
 #     ∂z F_p + J_p + C_{A→h} + Div_p + N_h,
 #     F_p = -c_p θ̄ (w, π')_k,  J_p = F_p ∂z ln(ρ̄/θ̄),  C_{A→h} = c_p θ̄ (w, ∂z π')_k,
-#     Div_p = c_p θ̄ (π', D)_k,  N_h = -c_p (U, θ' ∇h π')_k.
+#     Div_p = c_p θ̄ (π', χ_a)_k,  N_h = -c_p (U, θ' ∇h π')_k.
 # For VKE, (w, -c_p θ ∂z π - g)_k = C_{A→z} + N_z with N_z = -c_p (w, θ' ∂z π')_k.
 # --------------------------------------------------------------------------------------------------
 @budget_metadata
@@ -760,7 +760,7 @@ def pressure_divergence_work(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                              divergence: xr.DataArray, rho: xr.DataArray,
                              theta_mean: xr.DataArray, exner: xr.DataArray,
                              dzw: xr.DataArray = None, name="div_pres") -> xr.DataArray:
-    """Pressure work by the anelastic-departure divergence: c_p θ̄ (π', D)_k."""
+    """Pressure work by the anelastic-departure divergence: c_p θ̄ (π', χ_a)_k."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_pres = cp * theta_mean * scalar_cross_spectrum(exner, div_d)
@@ -783,9 +783,9 @@ def nonconservative_adiabatic_pressure(vf_pres: xr.DataArray, rho: xr.DataArray,
 # Pseudo-incompressible grouping of the reference-profile terms
 #
 # The sums above are exact for any reference divergence. With the pseudo-incompressible
-# divergence D* = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = D + w ∂z ln θ̄ (Durran 1989), and F_X = -½(X, X w)_k,
-#     Div_X = ½(X, X D)_k = Div_X* + S_X,     Div_X* = ½(X, X D*)_k,   S_X = F_X ∂z ln θ̄,
-#     Div_p = c_p θ̄(π', D)_k = Div_p* + F_p ∂z ln θ̄,                  Div_p* = c_p θ̄(π', D*)_k.
+# divergence χ = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = χ_a + w ∂z ln θ̄ (Durran 1989), and F_X = -½(X, X w)_k,
+#     ½(X, X χ_a)_k = ½(X, X χ)_k + S_X,               S_X = F_X ∂z ln θ̄,
+#     c_p θ̄(π', χ_a)_k = c_p θ̄(π', χ)_k + F_p ∂z ln θ̄.
 # The second moves F_p ∂z ln θ̄ into J_p, which becomes F_p ∂z ln ρ̄: then
 # ∂z F_p + J_p = ρ̄⁻¹∂z(ρ̄ F_p), and the density-weighted layer integral of the vertical pressure
 # work is the difference of the boundary fluxes ρ̄ F_p, the vertical energy flux of gravity waves.
@@ -795,15 +795,15 @@ def nonconservative_adiabatic_pressure(vf_pres: xr.DataArray, rho: xr.DataArray,
 # continuity equation adds to the energy equation of linear gravity waves (Durran 1989, Sec. 5).
 #
 # The regrouping uses the same F_X as the J terms, so every sum is unchanged. On collocated grids
-# Div_X* and Div_p* are then exactly the co-spectra with D*; on Lorenz-staggered grids the fluxes
-# are formed at half levels and Div* differs from the collocated co-spectrum with D* by the
+# the new Div_X and Div_p are then exactly the co-spectra with χ; on Lorenz-staggered grids the
+# fluxes are formed at half levels and they differ from the collocated co-spectra with χ by the
 # vertical discretization.
 # --------------------------------------------------------------------------------------------------
 REFERENCE_DIVERGENCES = ("anelastic", "pseudo_incompressible")
 
 
 def pseudo_incompressible_regrouping(terms: dict, theta_mean: xr.DataArray) -> dict:
-    """Regroup anelastic-grouped terms with D* = D + w ∂z ln θ̄.
+    """Regroup anelastic-grouped terms with χ = χ_a + w ∂z ln θ̄.
 
     ``terms`` holds vf_hke, vf_vke, vf_ape, vf_pres, div_hke, div_vke, div_ape, div_pres and
     j_pres (2-D or isotropic spectra, all alike). Returns the new div_*, j_pres and the
@@ -1214,7 +1214,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         np_vke_2d = nonlinear_pressure_work_vke(w, theta_prime, exner_prime, name="np_vke")
     np_vke = _iso(np_vke_2d, dx, dy, cumulative=cumulative)
 
-    # --- COMPRESSIBILITY TERMS: D = ρ̄⁻¹∇·(ρ̄v), consistent with the J terms above ---
+    # --- COMPRESSIBILITY TERMS: χ_a = ρ̄⁻¹∇·(ρ̄v), consistent with the J terms above ---
     div_hke_2d = divergence_hke(u, v, w, divergence, rho=rho, dzw=dzw, name="div_hke")
     div_hke = _iso(div_hke_2d, dx, dy, cumulative=cumulative)
 
@@ -1225,7 +1225,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                 name="div_ape")
     div_ape = _iso(div_ape_2d, dx, dy, cumulative=cumulative)
 
-    # --- REFERENCE DIVERGENCE: anelastic D (default) or pseudo-incompressible D* (regrouped; the
+    # --- REFERENCE DIVERGENCE: anelastic χ_a (default) or pseudo-incompressible χ (regrouped; the
     # isotropic spectra are linear in the 2-D ones and the factor depends on z only) ---
     strat_hke = strat_vke = strat_ape = None
     if reference_divergence == "pseudo_incompressible":

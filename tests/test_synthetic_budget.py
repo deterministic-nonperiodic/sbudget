@@ -667,8 +667,8 @@ def test_compute_budget_mean_flow_exchange():
 
 def test_reference_divergence_pseudo_incompressible():
     """reference_divergence = "pseudo_incompressible" regroups the reference-profile terms with
-    D* = (rho theta)^-1 div(rho theta v) = D + w dz ln theta_mean:
-      - the 2-D regrouping is the co-spectrum with D* (D* formed as the anelastic divergence of
+    chi = (rho theta)^-1 div(rho theta v) = chi_a + w dz ln theta_mean:
+      - the 2-D regrouping is the co-spectrum with chi (chi formed as the anelastic divergence of
         the density rho theta_mean), to round-off;
       - every sum is that of the anelastic grouping (div_X + strat_X, j_pres + div_pres), and the
         other terms are identical;
@@ -688,7 +688,7 @@ def test_reference_divergence_pseudo_incompressible():
     pres = (1e5 * np.exp(-zf / 7000.0))[:, None, None] * (1.0 + 2e-3 * v)
     rho = pres / (287.0 * 240.0)
 
-    # 2-D: the regrouped terms are the co-spectra with D*
+    # 2-D: the regrouped terms are the co-spectra with chi
     u, v, w, theta, rho = _periodic(10 * u, 10 * v, w, theta, rho)
     theta_mean = domain_mean(theta)
     theta_prime = theta - theta_mean
@@ -708,7 +708,7 @@ def test_reference_divergence_pseudo_incompressible():
     for k in ("div_hke", "div_vke", "div_ape", "div_pres"):
         star = terms[k + "_star"]
         err = float(np.abs(regrouped[k] - star).max() / np.abs(star).max())
-        print(f"  2-D {k}: regrouped vs co-spectrum with D*, max rel. difference {err:.1e}")
+        print(f"  2-D {k}: regrouped vs co-spectrum with chi, max rel. difference {err:.1e}")
         assert err < 1e-10, (k, err)
 
     # compute_budget: same sums, J_p with dz ln rho_mean

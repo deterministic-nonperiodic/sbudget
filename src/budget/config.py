@@ -52,7 +52,7 @@ class ComputeConfig:
     # "proxy" = spectra of vorticity and divergence over 2 k² (carry the derivative's response)
     energy_split: str = "helmholtz"
     # spectral_budget compressibility terms relative to the anelastic divergence
-    # D = rho^-1 div(rho v) ("anelastic") or the pseudo-incompressible D* = (rho theta)^-1
+    # chi_a = rho^-1 div(rho v) ("anelastic") or the pseudo-incompressible chi = (rho theta)^-1
     # div(rho theta v) ("pseudo_incompressible": J_p = F_p d/dz ln rho, and strat_* terms)
     reference_divergence: str = "anelastic"
     # floating-point type of the fields: "float64" (default; the budget closes to double-precision

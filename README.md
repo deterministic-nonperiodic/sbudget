@@ -40,8 +40,8 @@ $(a,b)_k$ is the co-spectrum summed over the wavenumber shell $k$:
   $J_p = F_{p\uparrow}\partial_z\ln(\bar\rho/\bar\theta)$ — **reference-profile** terms; with them,
   $\partial_z F + J = \bar\rho^{-1}\partial_z(\bar\rho F)$ (HKE), so density-weighted layer
   integrals reduce to boundary fluxes.
-* $\mathrm{Div}_X = \tfrac12(X, X D)_k$, $\mathrm{Div}_p = c_p\bar\theta(\pi', D)_k$ — **compressibility**
-  terms, with $D = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$ (zero for anelastic flow).
+* $\mathrm{Div}_X = \tfrac12(X, X\chi_a)_k$, $\mathrm{Div}_p = c_p\bar\theta(\pi', \chi_a)_k$ — **compressibility**
+  terms, with $\chi_a = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$ (zero for anelastic flow).
 * $C_{A\to h} = c_p\bar\theta(w,\partial_z\pi') _k$ — **conversion** from APE to HKE (pressure work);
   $C _{A\to z} = (g/\bar\theta)(w,\theta') _k - c_p\bar\theta(w,\partial_z\pi') _k$ — conversion to
   VKE (buoyancy minus vertical pressure work); $C _A = (g/\bar\theta)(w,\theta') _k$ is the total
@@ -257,13 +257,11 @@ What the terms do:
   vertical pressure flux $c_p\bar\theta(w, \pi')_k$ is the wave energy flux, and its convergence
   in a layer marks where waves deposit energy.
 * **Lateral transport** is the import through the side boundaries (zero on periodic axes).
-* **Small terms**: compressibility ($D = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$, zero for
+* **Small terms**: compressibility ($\chi_a = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$, zero for
   anelastic flow) and pressure work by $\theta'$. They are needed for exact closure and are
   usually small where the flow is nearly anelastic. With
-  `reference_divergence: pseudo_incompressible` the compressibility terms use
-  $D^* = (\bar\rho\bar\theta)^{-1}\nabla\cdot(\bar\rho\bar\theta\mathbf{v})$ instead, and the
-  stratification terms `strat_hke`, `strat_vke`, `strat_ape` join the budgets. They are not
-  small where the stratification is strong.
+  `reference_divergence: pseudo_incompressible` they use $\chi$ instead, and the stratification
+  terms `strat_*` join the budgets (see [Reference divergence](#reference-divergence)).
 * The diabatic and dissipative terms are not computed. With the tendency $\partial_t E(k)$ from
   consecutive outputs, they are the residual.
 
@@ -399,8 +397,8 @@ wind adds wave–mean-flow exchange, which `--perturbation` removes. Closed-form
 ### References:
 
 - J. Peng, L. Zhang, and J. Guan (2015). Applications of a Moist Nonhydrostatic Formulation of the
-  Spectral Energy Budget to Baroclinic Waves. J. Atmos. Sci., 70(7), 2055-2073.
-  https://doi.org/10.1175/JAS-D-14-0306.1
+  Spectral Energy Budget to Baroclinic Waves. Part I: The Lower-Stratospheric Energy Spectra.
+  J. Atmos. Sci., 72(5), 2090-2108. https://doi.org/10.1175/JAS-D-14-0306.1
 - Wang, Y., L. Zhang, J. Peng, and S. Liu, 2018: Mesoscale Horizontal Kinetic Energy Spectra of a
   Tropical Cyclone.
   J. Atmos. Sci., 75, 3579–3596, https://doi.org/10.1175/JAS-D-17-0391.1.
@@ -423,6 +421,8 @@ wind adds wave–mean-flow exchange, which `--perturbation` removes. Closed-form
 - Y. Morinishi, T. S. Lund, O. V. Vasilyev, and P. Moin (1998). Fully conservative higher order
   finite difference schemes for incompressible flow. J. Comput. Phys., 143, 90-124.
   https://doi.org/10.1006/jcph.1998.5962
+- D. R. Durran (1989). Improving the anelastic approximation. J. Atmos. Sci., 46, 1453-1461.
+  https://doi.org/10.1175/1520-0469(1989)046%3C1453:ITAA%3E2.0.CO;2
 
 ### Install
 
@@ -598,43 +598,20 @@ HKE. The choice is recorded in the attribute `energy_split`.
 
 The advective and pressure terms split exactly into flux divergences, reference-profile terms
 (`j_*`) and compressibility terms (`div_*`) for any reference divergence; the choice decides
-which part goes where. `reference_divergence` (`--reference-divergence`) sets it:
+which part goes where, and every sum is the same. `reference_divergence`
+(`--reference-divergence`) sets it:
 
-- `anelastic` (default): $D = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$, with
-  $J_X = F_X\partial_z\ln\bar\rho$ ($J_A = F_A\partial_z\ln(\bar\rho/\gamma)$) and
-  $J_p = F_p\partial_z\ln(\bar\rho/\bar\theta)$. The density-weighted layer integral of the
-  vertical pressure work, $\int\bar\theta\,\partial_z(\bar\rho F_p/\bar\theta)\,dz$, is not a
-  difference of boundary fluxes.
-- `pseudo_incompressible`: the pseudo-incompressible divergence
-  $D^* = (\bar\rho\bar\theta)^{-1}\nabla\cdot(\bar\rho\bar\theta\mathbf{v}) = D + w\,\partial_z\ln\bar\theta$
-  (Durran 1989). Then
-  $\tfrac12(X, XD)_k = \tfrac12(X, XD^*)_k + S_X$ with the stratification term
-  $S_X = F_X\partial_z\ln\bar\theta$ (`strat_hke`, `strat_vke`, `strat_ape`; for HKE
-  $F_h N^2/g$), and
-  $c_p\bar\theta(\pi', D)_k = c_p\bar\theta(\pi', D^*)_k + F_p\partial_z\ln\bar\theta$, whose last
-  term moves into $J_p = F_p\partial_z\ln\bar\rho$. The vertical pressure work then integrates
-  to the boundary fluxes $\bar\rho F_p \approx -(w, p')_k$, the vertical energy flux of gravity
-  waves, as the HKE flux does.
+- `anelastic` (default): $\chi_a = \bar\rho^{-1}\nabla\cdot(\bar\rho\mathbf{v})$, with
+  $J_X = F_X\partial_z\ln\bar\rho$ and $J_p = F_p\partial_z\ln(\bar\rho/\bar\theta)$.
+- `pseudo_incompressible`:
+  $\chi = (\bar\rho\bar\theta)^{-1}\nabla\cdot(\bar\rho\bar\theta\mathbf{v}) = \chi_a + w\,\partial_z\ln\bar\theta$
+  (Durran 1989), with $J_p = F_p\partial_z\ln\bar\rho$ and the stratification terms
+  $S_X = F_X\partial_z\ln\bar\theta$ (`strat_hke`, `strat_vke`, `strat_ape`). The vertical
+  pressure work then integrates to the boundary fluxes $\bar\rho F_p$, the vertical energy flux
+  of gravity waves, and the compressibility terms are small where gravity waves dominate.
 
-Every sum is the same in both: `div_X` (anelastic) = `div_X + strat_X`, and `j_pres + div_pres`
-is unchanged; all other terms are identical. The term that separates the two pressure
-groupings, $-\bar\rho F_p\partial_z\ln\bar\theta = c_p\bar\rho\,(w, \pi')_k\,d\bar\theta/dz$, is
-the energy source that the anelastic continuity equation adds to the energy equation of linear
-gravity waves (Durran 1989, Section 5). Gravity waves, hydrostatic or not, are consistent with the
-pseudo-incompressible equations for any stratification, and with the anelastic equations only
-where it is weak (Durran 1989; Achatz et al. 2010), so `div_*` with $D^*$ are the smaller
-compressibility terms where the stratification is strong. The
-stratification terms are not flux divergences: they remain as terms of their own.
-
-The regrouping uses the same fluxes $F$ as the `j_*` terms. On collocated grids the new `div_*`
-are the co-spectra with $D^*$ to round-off; on Lorenz-staggered grids, where the fluxes are formed
-at half levels, they differ from those by the vertical discretization. The choice is recorded
-in the attribute `reference_divergence`, and the long names of the affected terms say which
-divergence they use.
-
-Durran, D. R., 1989: Improving the anelastic approximation. *J. Atmos. Sci.*, **46**, 1453–1461.
-Achatz, U., R. Klein, and F. Senf, 2010: Gravity waves, scale asymptotics and the
-pseudo-incompressible equations. *J. Fluid Mech.*, **663**, 120–147.
+The derivation, the physical meaning of the terms and the relation to earlier formulations are in
+[docs/reference_divergence.md](docs/reference_divergence.md).
 
 On a bounded axis the FFT treats the domain as periodic, and the jump between its two ends
 leaks into every wavenumber of HKE, VKE and APE, which keep a flat tail near the grid scale.
