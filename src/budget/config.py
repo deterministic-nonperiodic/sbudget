@@ -51,6 +51,10 @@ class ComputeConfig:
     # rke and dke: "helmholtz" = Fourier projection of the wind (RKE + DKE = HKE in every mode),
     # "proxy" = spectra of vorticity and divergence over 2 k² (carry the derivative's response)
     energy_split: str = "helmholtz"
+    # spectral_budget compressibility terms relative to the anelastic divergence
+    # D = rho^-1 div(rho v) ("anelastic") or the pseudo-incompressible D* = (rho theta)^-1
+    # div(rho theta v) ("pseudo_incompressible": J_p = F_p d/dz ln rho, and strat_* terms)
+    reference_divergence: str = "anelastic"
     # floating-point type of the fields: "float64" (default; the budget closes to double-precision
     # round-off) or "float32" (half the memory; closure to ~1e-8)
     precision: str = "float64"
@@ -203,6 +207,10 @@ def apply_overrides(cfg, args):
     es = _get(args, "energy_split")
     if es is not None:
         _set_nested(cfg, ["compute", "energy_split"], str(es))
+
+    rd = _get(args, "reference_divergence")
+    if rd is not None:
+        _set_nested(cfg, ["compute", "reference_divergence"], str(rd))
 
     pr = _get(args, "precision")
     if pr is not None:

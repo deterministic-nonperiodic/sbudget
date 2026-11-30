@@ -665,6 +665,89 @@ def test_compute_budget_mean_flow_exchange():
                 assert size > 1e-2, (axes, mf, size)
 
 
+def test_reference_divergence_pseudo_incompressible():
+    """reference_divergence = "pseudo_incompressible" regroups the reference-profile terms with
+    D* = (rho theta)^-1 div(rho theta v) = D + w dz ln theta_mean:
+      - the 2-D regrouping is the co-spectrum with D* (D* formed as the anelastic divergence of
+        the density rho theta_mean), to round-off;
+      - every sum is that of the anelastic grouping (div_X + strat_X, j_pres + div_pres), and the
+        other terms are identical;
+      - j_pres = F_p dz ln rho_mean, the factor of j_hke, so that dz F_p + J_p = rho^-1 dz(rho F_p);
+      - the outputs carry rho_mean, theta_mean and the attribute reference_divergence."""
+    from types import SimpleNamespace
+    from budget.budget import (compute_budget, pseudo_incompressible_regrouping, divergence_vke,
+                               divergence_ape, turbulent_vke_flux, turbulent_ape_flux,
+                               pressure_flux, pressure_divergence_work,
+                               nonconservative_adiabatic_pressure)
+    from budget.numeric_tools import domain_mean
+    from budget.thermodynamics import lorenz_parameter
+    u, v, w, th, dx = _random_3d_fields(seed=11, n=40, w_amp=1.0)
+    zf = u.z.values
+    theta = 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th
+    # pressure with horizontal perturbations, so that pi' and the pressure terms are non-zero
+    pres = (1e5 * np.exp(-zf / 7000.0))[:, None, None] * (1.0 + 2e-3 * v)
+    rho = pres / (287.0 * 240.0)
+
+    # 2-D: the regrouped terms are the co-spectra with D*
+    u, v, w, theta, rho = _periodic(10 * u, 10 * v, w, theta, rho)
+    theta_mean = domain_mean(theta)
+    theta_prime = theta - theta_mean
+    gamma = lorenz_parameter(theta_mean)
+    exner = 0.01 * th
+    div = horizontal_divergence(u, v)
+    terms = {"vf_hke": turbulent_hke_flux(u, v, w), "vf_vke": turbulent_vke_flux(w),
+             "vf_ape": turbulent_ape_flux(w, theta_prime, gamma),
+             "vf_pres": pressure_flux(theta_mean, w, exner)}
+    for key, r in (("", rho), ("_star", rho * theta_mean)):
+        terms["div_hke" + key] = divergence_hke(u, v, w, div, rho=r)
+        terms["div_vke" + key] = divergence_vke(u, v, w, div, rho=r)
+        terms["div_ape" + key] = divergence_ape(u, v, w, theta_prime, gamma, div, rho=r)
+        terms["div_pres" + key] = pressure_divergence_work(u, v, w, div, r, theta_mean, exner)
+    terms["j_pres"] = nonconservative_adiabatic_pressure(terms["vf_pres"], rho, theta_mean)
+    regrouped = pseudo_incompressible_regrouping(terms, theta_mean)
+    for k in ("div_hke", "div_vke", "div_ape", "div_pres"):
+        star = terms[k + "_star"]
+        err = float(np.abs(regrouped[k] - star).max() / np.abs(star).max())
+        print(f"  2-D {k}: regrouped vs co-spectrum with D*, max rel. difference {err:.1e}")
+        assert err < 1e-10, (k, err)
+
+    # compute_budget: same sums, J_p with dz ln rho_mean
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "theta": theta, "pressure": pres, "density": rho})
+    out = {}
+    for ref in ("anelastic", "pseudo_incompressible"):
+        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                      transfer_form="conservative",
+                                                      periodic_axes=["x", "y"],
+                                                      rechunk_spatial=False,
+                                                      reference_divergence=ref))
+        out[ref] = compute_budget(ds, cfg).compute()
+    an, ps = out["anelastic"], out["pseudo_incompressible"]
+    assert an.attrs["reference_divergence"] == "anelastic"
+    assert ps.attrs["reference_divergence"] == "pseudo_incompressible"
+    assert "strat_hke" not in an and all(f"strat_{k}" in ps for k in ("hke", "vke", "ape"))
+    changed = {"div_hke", "div_vke", "div_ape", "div_pres", "j_pres",
+               "strat_hke", "strat_vke", "strat_ape"}
+    for name in an.data_vars:
+        if name not in changed:
+            assert np.array_equal(an[name].values, ps[name].values, equal_nan=True), name
+    sums = [(["div_hke"], ["div_hke", "strat_hke"]), (["div_vke"], ["div_vke", "strat_vke"]),
+            (["div_ape"], ["div_ape", "strat_ape"]), (["j_pres", "div_pres"], ["j_pres", "div_pres"])]
+    for a_terms, p_terms in sums:
+        a = sum(an[t] for t in a_terms)
+        p = sum(ps[t] for t in p_terms)
+        err = float(np.abs(a - p).max() / np.abs(a).max())
+        print(f"  {' + '.join(p_terms)} = anelastic {' + '.join(a_terms)}: max rel. diff. {err:.1e}")
+        assert err < 1e-12, (p_terms, err)
+    ddz_ln_rho = np.log(ps.rho_mean).differentiate("z", edge_order=2)
+    for j, vf in (("j_pres", "vf_pres"), ("j_hke", "vf_hke")):
+        err = float(np.abs(ps[j] - ps[vf] * ddz_ln_rho).max() / np.abs(ps[j]).max())
+        assert err < 1e-12, (j, err)
+    shift = float(np.abs(an.j_pres - ps.j_pres).max() / np.abs(an.j_pres).max())
+    print(f"  j_pres = vf_pres dz ln rho_mean (as j_hke); change from the anelastic J_p: {shift:.2f}")
+    assert shift > 1e-3
+    assert np.allclose(ps.theta_mean, domain_mean(theta)) and ps.rho_mean.attrs["units"] == "kg m-3"
+
+
 def test_compute_budget_lateral_flux_at_k0():
     """lf0_hke, lf0_vke, lf0_ape, lf0_pres are the lateral flux divergences at k = 0, which the
     isotropic spectra leave out. They vanish on periodic axes (skew-adjointness holds at k = 0 as
@@ -2779,6 +2862,7 @@ if __name__ == "__main__":
              test_default_detrend_keeps_the_split_exact,
              test_compute_budget_mean_flow_exchange,
              test_compute_budget_lateral_flux_at_k0,
+             test_reference_divergence_pseudo_incompressible,
              test_lateral_pressure_flux_reference,
              test_example_plot_budget,
              test_parseval_on_lonlat_grids,

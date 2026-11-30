@@ -446,6 +446,12 @@ def main(argv: list[str] | None = None) -> None:
                            help="rke and dke: Fourier projection of the wind (helmholtz, "
                                 "default; RKE + DKE = HKE in every mode) or spectra of "
                                 "vorticity and divergence over 2 k^2 (proxy).")
+    p_compute.add_argument("--reference-divergence", choices=["anelastic", "pseudo_incompressible"],
+                           help="spectral_budget compressibility terms relative to the anelastic "
+                                "divergence (anelastic, default) or the pseudo-incompressible "
+                                "divergence (pseudo_incompressible: J_p = F_p d/dz ln rho, so "
+                                "the vertical pressure work integrates to boundary fluxes, and "
+                                "stratification terms strat_hke, strat_vke, strat_ape).")
 
     _add_bool_pair(p_compute, "rechunk-spatial", "rechunk_spatial",
                    "Force single spatial chunks for FFTs (recommended).",

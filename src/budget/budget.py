@@ -125,6 +125,24 @@ _BUDGET_META = {
                "Horizontal pressure work by potential temperature perturbations", _BUDGET_UNITS),
     "np_vke": ("nonlinear_pressure_work_vke",
                "Vertical pressure work by potential temperature perturbations", _BUDGET_UNITS),
+    "strat_hke": ("hke_stratification_term",
+                  "Stratification term of the HKE budget, F_h d/dz ln theta_mean", _BUDGET_UNITS),
+    "strat_vke": ("vke_stratification_term",
+                  "Stratification term of the VKE budget, F_z d/dz ln theta_mean", _BUDGET_UNITS),
+    "strat_ape": ("ape_stratification_term",
+                  "Stratification term of the APE budget, F_A d/dz ln theta_mean", _BUDGET_UNITS),
+    "rho_mean": ("air_density", "Horizontal domain mean of density", "kg m-3"),
+    "theta_mean": ("air_potential_temperature", "Horizontal domain mean of potential temperature",
+                   "K"),
+}
+
+# long names that depend on the reference divergence (pseudo_incompressible_regrouping)
+_PSEUDO_INCOMPRESSIBLE_LONG_NAMES = {
+    "div_hke": "Divergence contribution to HKE budget (pseudo-incompressible departure)",
+    "div_vke": "Divergence contribution to VKE budget (pseudo-incompressible departure)",
+    "div_ape": "Divergence contribution to APE budget (pseudo-incompressible departure)",
+    "div_pres": "Pressure work by the pseudo-incompressible-departure divergence",
+    "j_pres": "Reference-density term of the vertical pressure flux, F_p d/dz ln rho_mean",
 }
 
 
@@ -608,6 +626,9 @@ def conversion_ape(theta_mean: xr.DataArray, theta_prime: xr.DataArray, w: xr.Da
 #     Div_X = ½ (X, X D)_k,   J_X = F_X ∂z ln ρ̄   (J_A = F_A ∂z ln(ρ̄/γ) for APE).
 # Then ∂z F_X + J_X = ρ̄⁻¹ ∂z(ρ̄ F_X) for HKE and VKE (γ ρ̄⁻¹ ∂z(ρ̄ F_A / γ) for APE), so the
 # density-weighted layer integrals of the HKE and VKE flux terms reduce to boundary fluxes ρ̄ F.
+# With reference_divergence = "pseudo_incompressible" the Div terms are taken relative to the
+# pseudo-incompressible divergence D* = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = D + w ∂z ln θ̄ instead (see
+# pseudo_incompressible_regrouping).
 # --------------------------------------------------------------------------------------------------
 def _ddz_log_rho_mean(rho: xr.DataArray) -> xr.DataArray:
     """∂z ln ρ̄ with ρ̄ the horizontal domain mean of density."""
@@ -758,6 +779,48 @@ def nonconservative_adiabatic_pressure(vf_pres: xr.DataArray, rho: xr.DataArray,
     return j_pres.rename(name)
 
 
+# --------------------------------------------------------------------------------------------------
+# Pseudo-incompressible grouping of the reference-profile terms
+#
+# The sums above are exact for any reference divergence. With the pseudo-incompressible
+# divergence D* = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = D + w ∂z ln θ̄ (Durran 1989), and F_X = -½(X, X w)_k,
+#     Div_X = ½(X, X D)_k = Div_X* + S_X,     Div_X* = ½(X, X D*)_k,   S_X = F_X ∂z ln θ̄,
+#     Div_p = c_p θ̄(π', D)_k = Div_p* + F_p ∂z ln θ̄,                  Div_p* = c_p θ̄(π', D*)_k.
+# The second moves F_p ∂z ln θ̄ into J_p, which becomes F_p ∂z ln ρ̄: then
+# ∂z F_p + J_p = ρ̄⁻¹∂z(ρ̄ F_p), and the density-weighted layer integral of the vertical pressure
+# work is the difference of the boundary fluxes ρ̄ F_p, the vertical energy flux of gravity waves.
+# The stratification terms S_X (X = HKE, VKE, APE) are reported separately: they are not flux
+# divergences, and not small where the stratification is strong. The anelastic grouping instead
+# leaves -ρ̄ F_p ∂z ln θ̄ = c_p ρ̄ (w, π')_k dθ̄/dz in J_p, the energy source that the anelastic
+# continuity equation adds to the energy equation of linear gravity waves (Durran 1989, Sec. 5).
+#
+# The regrouping uses the same F_X as the J terms, so every sum is unchanged. On collocated grids
+# Div_X* and Div_p* are then exactly the co-spectra with D*; on Lorenz-staggered grids the fluxes
+# are formed at half levels and Div* differs from the collocated co-spectrum with D* by the
+# vertical discretization.
+# --------------------------------------------------------------------------------------------------
+REFERENCE_DIVERGENCES = ("anelastic", "pseudo_incompressible")
+
+
+def pseudo_incompressible_regrouping(terms: dict, theta_mean: xr.DataArray) -> dict:
+    """Regroup anelastic-grouped terms with D* = D + w ∂z ln θ̄.
+
+    ``terms`` holds vf_hke, vf_vke, vf_ape, vf_pres, div_hke, div_vke, div_ape, div_pres and
+    j_pres (2-D or isotropic spectra, all alike). Returns the new div_*, j_pres and the
+    stratification terms strat_hke, strat_vke, strat_ape. The sum of the terms is unchanged.
+    """
+    ddz_ln_theta = np.log(theta_mean).differentiate("z", edge_order=2)
+    out = {}
+    for key in ("hke", "vke", "ape"):
+        strat = terms[f"vf_{key}"] * ddz_ln_theta
+        out[f"strat_{key}"] = strat.rename(f"strat_{key}")
+        out[f"div_{key}"] = (terms[f"div_{key}"] - strat).rename(f"div_{key}")
+    theta_work = terms["vf_pres"] * ddz_ln_theta
+    out["j_pres"] = (terms["j_pres"] + theta_work).rename("j_pres")
+    out["div_pres"] = (terms["div_pres"] - theta_work).rename("div_pres")
+    return out
+
+
 @budget_metadata
 def nonlinear_pressure_work_hke(u: xr.DataArray, v: xr.DataArray, theta_prime: xr.DataArray,
                                 exner: xr.DataArray, name="np_hke") -> xr.DataArray:
@@ -889,6 +952,13 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     ds = mark_periodic(ds.copy(), periodic)
     derivative_scheme = getattr(cfg.compute, "horizontal_derivative", None) or "compact6"
     ds = mark_horizontal_derivative(ds, derivative_scheme)
+
+    # Reference divergence of the compressibility terms: "anelastic" (default) or
+    # "pseudo_incompressible" (see pseudo_incompressible_regrouping)
+    reference_divergence = str(getattr(cfg.compute, "reference_divergence", None) or "anelastic")
+    if reference_divergence not in REFERENCE_DIVERGENCES:
+        raise ValueError(f"reference_divergence must be one of {REFERENCE_DIVERGENCES}, "
+                         f"not {reference_divergence!r}")
 
     # Get wind field, variable names are normalized to logical names.
     u = ds["u"]
@@ -1155,6 +1225,18 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                 name="div_ape")
     div_ape = _iso(div_ape_2d, dx, dy, cumulative=cumulative)
 
+    # --- REFERENCE DIVERGENCE: anelastic D (default) or pseudo-incompressible D* (regrouped; the
+    # isotropic spectra are linear in the 2-D ones and the factor depends on z only) ---
+    strat_hke = strat_vke = strat_ape = None
+    if reference_divergence == "pseudo_incompressible":
+        pi = pseudo_incompressible_regrouping(
+            {"vf_hke": vf_hke, "vf_vke": vf_vke, "vf_ape": vf_ape, "vf_pres": vf_pres,
+             "div_hke": div_hke, "div_vke": div_vke, "div_ape": div_ape, "div_pres": div_pres,
+             "j_pres": j_pres}, theta_mean)
+        div_hke, div_vke, div_ape = pi["div_hke"], pi["div_vke"], pi["div_ape"]
+        div_pres, j_pres = pi["div_pres"], pi["j_pres"]
+        strat_hke, strat_vke, strat_ape = pi["strat_hke"], pi["strat_vke"], pi["strat_ape"]
+
     ref_ape = None
     if gamma_t is not None and theta_mean_t is not None:
         ref_ape = _iso(ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t),
@@ -1166,13 +1248,18 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
               j_hke, j_vke, j_ape, vf_hke, vf_vke, vf_ape, cad, caz,
               vf_pres, vfd_pres, j_pres, div_pres, np_hke, np_vke,
               div_hke, div_vke, div_ape, lf_hke, lf_vke, lf_ape, lf_pres,
-              mf_hke, mf_vke, mf_ape, lf0_hke, lf0_vke, lf0_ape, lf0_pres]
+              mf_hke, mf_vke, mf_ape, lf0_hke, lf0_vke, lf0_ape, lf0_pres,
+              strat_hke, strat_vke, strat_ape,
+              domain_mean(rho).rename("rho_mean"), theta_mean.rename("theta_mean")]
 
     # Filter out None and assemble into Dataset. Metadata by output name: terms built outside the
     # decorated functions (staggered vertical terms, flux divergences) would otherwise keep the
     # attributes of their inputs.
     fluxes = xr.Dataset({da.name: _set_budget_metadata(da, da.name)
                          for da in fluxes if da is not None})
+    if reference_divergence == "pseudo_incompressible":
+        for name, long_name in _PSEUDO_INCOMPRESSIBLE_LONG_NAMES.items():
+            fluxes[name].attrs["long_name"] = long_name
 
     # settings that determine how the output is read (netCDF attributes cannot be boolean)
     fluxes.attrs.update({
@@ -1189,6 +1276,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         "energy_spectra_extension": spectra_extension if treated else "none",
         "energy_spectra_treated_axes": ",".join(treated) or "none",
         "energy_split": energy_split,
+        "reference_divergence": reference_divergence,
         "precision": str(u.dtype),
         "spectral_detrend": str(SPECTRAL_CFG["detrend"]["type"]),
         "spectral_taper": int(bool(SPECTRAL_CFG["taper"]["enabled"])),
