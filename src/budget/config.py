@@ -25,7 +25,7 @@ class ComputeConfig:
     norm: str | None = None  # None or "ortho"
     dx: float | None = None
     dy: float | None = None
-    # "conservative" (skew-symmetric: sums to zero over wavenumbers), "flux" or "invariant"
+    # "conservative" (skew-symmetric: sums to zero over wavenumbers) or "flux"
     transfer_form: str | None = "conservative"
     # horizontal axes on which the data are periodic: None/"auto" = detected from the data (seam
     # test, see budget.resolve_periodic_axes), or a list ("x", "y"; [] = none); a global

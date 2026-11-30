@@ -483,7 +483,7 @@ def skew_symmetric_advection(scalar: xr.DataArray, u: xr.DataArray,
                                                                              v * scalar))
 
 
-# --- vector helpers for invariant-form terms ---
+# --- horizontal vector helpers ---
 def stack_vector(u: xr.DataArray, v: xr.DataArray, name: str | None = None) -> xr.DataArray:
     """Stack two horizontal components into a 2-component DataArray with dim ``comp``.
 

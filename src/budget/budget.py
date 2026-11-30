@@ -335,47 +335,6 @@ def nonlinear_hke_transfer_flux(
 
 
 @budget_metadata
-def nonlinear_hke_transfer_invariant(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
-                                     divergence: xr.DataArray, vorticity: xr.DataArray,
-                                     name="pi_nke") -> xr.DataArray:
-    """Invariant-form nonlinear KE transfer (Augier & Lindborg 2013, Eq. A2).
-
-    Works in the current workflow using xarray stacking and spectral primitives:
-    - Build horizontal vectors with a ``comp={u,v}`` dimension
-    - Use physical-space gradients and shears
-    - Convert to spectral space via component-wise cross spectra and sum
-    """
-
-    # Physical-space kinetic energy and its horizontal gradient (vector)
-    hke_phys = 0.5 * (u ** 2 + v ** 2)
-
-    grad_hke = stack_vector(*horizontal_gradient(hke_phys), name="grad_hke")
-
-    # Wind vector and vertical shear vector
-    wind = stack_vector(u, v, name="wind")
-    wind_shear = stack_vector(u.differentiate('z', edge_order=2),
-                              v.differentiate('z', edge_order=2),
-                              name="wind_shear")
-
-    # Divergence and vorticity. Compute if any is absent for consistency.
-    if divergence is None or vorticity is None:
-        divergence = horizontal_divergence(u, v)
-        vorticity = relative_vorticity(u, v)
-
-    # Rotational form advection vector
-    advection = grad_hke + vorticity * rotate_vector(wind)
-    advection += (divergence * wind + w * wind_shear) / 2.0
-
-    # Nonlinear spectral transfer (antisymmetric vertical part: see nonlinear_hke_transfer_flux)
-    adv_transfer = - vector_cross_spectrum(wind, advection)
-    vertical_transport = 0.5 * vector_cross_spectrum(wind_shear, w * wind)
-
-    pi_nke = adv_transfer + vertical_transport
-
-    return pi_nke.rename(name)
-
-
-@budget_metadata
 def coriolis_linear_transfer(u: xr.DataArray, v: xr.DataArray, name="pi_lke") -> xr.DataArray:
     """Coriolis linear transfer term for horizontal kinetic energy (HKE), vectorized."""
 
@@ -1085,19 +1044,19 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     ape_1d = _iso_energy(available_potential_energy_spectra(theta_e, gamma, name="ape"))
 
     # ----- Calculate nonlinear spectral transfer → π(HKE) -----
-    # "conservative" (default; skew-symmetric, sums to zero on periodic axes) | "flux" | "invariant"
+    # "conservative" (default; skew-symmetric, sums to zero on periodic axes) | "flux"
     transfer_mode = getattr(cfg.compute, "transfer_form", None) or "conservative"
-    if transfer_mode not in ("flux", "conservative", "invariant"):
-        raise ValueError(f"transfer_form {transfer_mode!r}: expected flux, conservative or "
-                         "invariant")
+    if transfer_mode == "invariant":
+        raise ValueError("transfer_form 'invariant' has been removed: it equals the other forms "
+                         "in the continuum, conserves only on periodic axes and does not fit the "
+                         "interior/lateral split; use 'conservative' (default) or 'flux'")
+    if transfer_mode not in ("flux", "conservative"):
+        raise ValueError(f"transfer_form {transfer_mode!r}: expected conservative or flux")
     conservative = transfer_mode == "conservative"
 
     # --- NONLINEAR SPECTRAL TRANSFER (pi_nke, pi_vke, pi_ape) ---
-    if transfer_mode == "invariant":
-        pi_nke_2d = nonlinear_hke_transfer_invariant(u, v, w, divergence, vorticity, name="pi_nke")
-    else:
-        pi_nke_2d = nonlinear_hke_transfer_flux(u, v, w, divergence, conservative=conservative,
-                                                name="pi_nke")
+    pi_nke_2d = nonlinear_hke_transfer_flux(u, v, w, divergence, conservative=conservative,
+                                            name="pi_nke")
 
     # Lateral split: pi_* is the interior transfer (sums to zero over wavenumbers on any domain),
     # lf_* the lateral flux divergence (zero on periodic axes); pi_* + lf_* is the full transfer.

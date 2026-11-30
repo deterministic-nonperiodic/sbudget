@@ -383,10 +383,10 @@ def main(argv: list[str] | None = None) -> None:
                            help="FFT normalization (use 'none' to disable normalization).")
     p_compute.add_argument("--dx", type=float, help="Grid spacing in x-direction (meters).")
     p_compute.add_argument("--dy", type=float, help="Grid spacing in y-direction (meters).")
-    p_compute.add_argument("--transfer-form", choices=["invariant", "flux", "conservative"],
+    p_compute.add_argument("--transfer-form", choices=["conservative", "flux"],
                            help="Formulation of the nonlinear spectral transfers: "
                                 "'conservative' (default; skew-symmetric: sums to zero over "
-                                "wavenumbers on periodic axes), 'flux' or 'invariant'.")
+                                "wavenumbers) or 'flux'.")
     p_compute.add_argument("--periodic-axes", type=_csv_or_list,
                            help="Horizontal axes on which the data are periodic: 'auto' "
                                 "(default; detected from the jump between the last and first "

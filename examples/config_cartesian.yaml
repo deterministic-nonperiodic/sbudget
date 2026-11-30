@@ -16,7 +16,7 @@ compute:
   dx: null                  # grid spacing (m); null: inferred from the coordinates
   dy: null
   cumulative: true          # cumulative sums from the smallest scale (default)
-  transfer_form: conservative  # conservative (skew-symmetric) | flux | invariant
+  transfer_form: conservative  # conservative (skew-symmetric) | flux
   periodic_axes: auto       # auto (seam test) | [x] | [x, y] | none
   nyquist_cutoff: true      # false: isotropic bins extend to the grid corner
   include_k0: false         # true: first bin at wavenumber 0 (domain totals)

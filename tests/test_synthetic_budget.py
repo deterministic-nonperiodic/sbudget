@@ -8,7 +8,6 @@ Spectral checks use periodic fields with tapering and detrending switched off, w
 identities hold up to finite-difference error:
   * every nonlinear transfer sums to zero over wavenumbers (conservation);
   * t_h + dF_h/dz + Div_h equals the spectrum of -(u, (u.grad)u + w du/dz) (closure);
-  * the flux and invariant forms of t_h agree.
 Physical-space checks compare D_ell with a brute-force lattice evaluation of
   D_ell = 1/4 sum_s grad G_ell(s) . du |du|^2 dA,   sum_s G_ell dA = 1,
 and test zero transfer for a steady Euler flow and positive (forward) transfer across shocks.
@@ -22,8 +21,8 @@ import xarray as xr
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import budget.spectral_primitives as sp  # noqa: E402
-from budget.budget import (nonlinear_hke_transfer_flux, nonlinear_hke_transfer_invariant,  # noqa: E402
-                           nonlinear_vke_transfer, nonlinear_ape_transfer, turbulent_hke_flux,
+from budget.budget import (nonlinear_hke_transfer_flux, nonlinear_vke_transfer,  # noqa: E402
+                           nonlinear_ape_transfer, turbulent_hke_flux,
                            vertical_gradient_flux, divergence_hke)
 from budget.inter_scale_transfers import inter_scale_kinetic_energy_transfer as _transfer  # noqa: E402
 
@@ -34,7 +33,7 @@ def inter_scale_kinetic_energy_transfer(data, **kwargs):
     default) rejects so as not to mix operators."""
     kwargs.setdefault("horizontal_derivative", "fd2")
     return _transfer(data, **kwargs)
-from budget.numeric_tools import (horizontal_divergence, relative_vorticity,  # noqa: E402
+from budget.numeric_tools import (horizontal_divergence,  # noqa: E402
                                   horizontal_advection, stack_vector)
 from budget.spectral_primitives import isotropize, vector_cross_spectrum, dc_component  # noqa: E402
 
@@ -112,11 +111,9 @@ def _rel(a, scale):
 # Spectral transfers
 # ------------------------------------------------------------------------------------------------
 def test_hke_transfer_conserves_and_closes():
-    # n = 80: the invariant form relies on the discrete identity (u.grad)u = grad K + zeta k x u,
-    # which holds only to second order (13% pointwise error at n = 40, 3% at n = 80).
     u, v, w, _, dx = _random_3d_fields(n=80)
     with _NoTaper():
-        div, vor = horizontal_divergence(u, v), relative_vorticity(u, v)
+        div = horizontal_divergence(u, v)
         wind = stack_vector(u, v)
         adv = stack_vector(horizontal_advection(u, u, v) + w * u.differentiate("z"),
                            horizontal_advection(v, u, v) + w * v.differentiate("z"))
@@ -126,8 +123,7 @@ def test_hke_transfer_conserves_and_closes():
         df = _interior(_shell_sum(vertical_gradient_flux(turbulent_hke_flux(u, v, w)), dx))
         dv = _interior(_shell_sum(divergence_hke(u, v, w, div), dx))
 
-        for name, t2d in [("flux", nonlinear_hke_transfer_flux(u, v, w, div)),
-                          ("invariant", nonlinear_hke_transfer_invariant(u, v, w, div, vor))]:
+        for name, t2d in [("flux", nonlinear_hke_transfer_flux(u, v, w, div))]:
             t = _interior(_shell_sum(t2d, dx))
             conservation = _rel(t, scale)
             closure = _rel(t + df + dv - exact, scale)
@@ -135,17 +131,6 @@ def test_hke_transfer_conserves_and_closes():
                   f"  (relative to the advective tendency)")
             assert conservation < 0.04, f"{name} form does not conserve HKE ({conservation:.3f})"
             assert closure < 0.03, f"{name} form does not close the HKE budget ({closure:.3f})"
-
-
-def test_flux_and_invariant_forms_agree():
-    u, v, w, _, dx = _random_3d_fields(seed=5, n=80)
-    with _NoTaper():
-        div, vor = horizontal_divergence(u, v), relative_vorticity(u, v)
-        a = _interior(isotropize(nonlinear_hke_transfer_flux(u, v, w, div), dx, dx))
-        b = _interior(isotropize(nonlinear_hke_transfer_invariant(u, v, w, div, vor), dx, dx))
-        diff = float(np.abs(a - b).max() / np.abs(a).max())
-        print(f"  max |flux - invariant| / max |flux| = {diff:.3f}")
-        assert diff < 0.1
 
 
 def test_vke_and_ape_transfers_conserve():
@@ -538,6 +523,28 @@ def test_compute_budget_conservative_periodic_axes():
     glob.lon.attrs.update(units="degrees_east", standard_name="longitude")
     glob.lat.attrs.update(units="degrees_north", standard_name="latitude")
     assert periodic_dims(glob) == ["lon"]                                   # global longitude
+
+
+def test_transfer_form_invariant_is_rejected():
+    """transfer_form 'invariant' was removed; old configurations fail with a clear message."""
+    from types import SimpleNamespace
+    from budget.budget import compute_budget
+    u, v, w, th, dx = _random_3d_fields(seed=11, n=16, w_amp=1.0)
+    zf = u.z.values
+    pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "pressure": pres,
+                     "theta": 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th,
+                     "density": pres / (287.0 * 240.0)})
+    for form, message in (("invariant", "has been removed"), ("other", "expected conservative")):
+        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, transfer_form=form,
+                                                      rechunk_spatial=False))
+        try:
+            compute_budget(ds, cfg)
+        except ValueError as err:
+            assert message in str(err), err
+        else:
+            raise AssertionError(f"transfer_form {form!r} was accepted")
+    print("  transfer_form 'invariant' and unknown forms raise ValueError")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -2825,7 +2832,7 @@ def test_compact6_budget_configuration():
 
 
 if __name__ == "__main__":
-    tests = [test_hke_transfer_conserves_and_closes, test_flux_and_invariant_forms_agree,
+    tests = [test_hke_transfer_conserves_and_closes, test_transfer_form_invariant_is_rejected,
              test_vke_and_ape_transfers_conserve, test_dell_matches_lattice_sum,
              test_dell_zero_for_steady_euler_flow, test_dell_positive_across_shocks,
              test_lattice_bins_partition_shifts, test_lattice_kernel_normalization,
