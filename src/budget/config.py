@@ -25,12 +25,14 @@ class ComputeConfig:
     norm: str | None = None  # None or "ortho"
     dx: float | None = None
     dy: float | None = None
-    # "conservative" (skew-symmetric: sums to zero over wavenumbers), "flux" or "invariant"
+    # "conservative" (skew-symmetric: sums to zero over wavenumbers) or "flux"
     transfer_form: str | None = "conservative"
     # horizontal axes on which the data are periodic: None/"auto" = detected from the data (seam
     # test, see budget.resolve_periodic_axes), or a list ("x", "y"; [] = none); a global
     # longitude always is
     periodic_axes: list[str] | str | None = None
+    # horizontal derivatives: "compact6" (default; uniform horizontal axes with >= 7 points) or "fd2"
+    horizontal_derivative: str = "compact6"
     shape_parameter: float = 1.0  # Shape parameter p for the mollifier filter
     # scale_transfer: generalized transfer D*_ell = D_ell - C_ell + V_ell, the counterpart of the
     # flux-form spectral transfer (see inter_scale_transfers.transfer_correction)
@@ -43,6 +45,19 @@ class ComputeConfig:
     # (False: bins extend to the grid corner, so sums include every mode), and add a k = 0 bin
     nyquist_cutoff: bool = True
     include_k0: bool = False
+    # spectral_budget energy spectra (hke, rke, dke, vke, ape) on bounded axes: "taper" = of the
+    # fields tapered (DPSS), "none" = as they are
+    spectra_extension: str = "taper"
+    # rke and dke: "helmholtz" = Fourier projection of the wind (RKE + DKE = HKE in every mode),
+    # "proxy" = spectra of vorticity and divergence over 2 k² (carry the derivative's response)
+    energy_split: str = "helmholtz"
+    # spectral_budget compressibility terms relative to the anelastic divergence
+    # chi_a = rho^-1 div(rho v) ("anelastic") or the pseudo-incompressible chi = (rho theta)^-1
+    # div(rho theta v) ("pseudo_incompressible": J_p = F_p d/dz ln rho, and strat_* terms)
+    reference_divergence: str = "anelastic"
+    # floating-point type of the fields: "float64" (default; the budget closes to double-precision
+    # round-off) or "float32" (half the memory; closure to ~1e-8)
+    precision: str = "float64"
     rechunk_spatial: bool = False  # ensure (y,x) are single chunks before FFTs
     # Dask scheduler: "threads", "distributed", or None = automatic ("distributed" under SLURM,
     # "threads" otherwise). See README "Choosing a scheduler" for the measurements behind this.
@@ -154,6 +169,8 @@ def apply_overrides(cfg, args):
 
     _set_nested(cfg, ["compute", "transfer_form"], _get(args, "transfer_form"))
 
+    _set_nested(cfg, ["compute", "horizontal_derivative"], _get(args, "horizontal_derivative"))
+
     pa = _get(args, "periodic_axes")
     if pa:
         _set_nested(cfg, ["compute", "periodic_axes"], [str(a) for a in pa])
@@ -182,6 +199,22 @@ def apply_overrides(cfg, args):
         val = _get(args, key)
         if val is not None:
             _set_nested(cfg, ["compute", key], bool(val))
+
+    se = _get(args, "spectra_extension")
+    if se is not None:
+        _set_nested(cfg, ["compute", "spectra_extension"], str(se))
+
+    es = _get(args, "energy_split")
+    if es is not None:
+        _set_nested(cfg, ["compute", "energy_split"], str(es))
+
+    rd = _get(args, "reference_divergence")
+    if rd is not None:
+        _set_nested(cfg, ["compute", "reference_divergence"], str(rd))
+
+    pr = _get(args, "precision")
+    if pr is not None:
+        _set_nested(cfg, ["compute", "precision"], str(pr))
 
     rs = _get(args, "rechunk_spatial")
     if rs is not None:

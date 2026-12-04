@@ -283,6 +283,7 @@ def _cmd_compute(args) -> None:
                 "vertical_advection": bool(getattr(cfg.compute, "vertical_advection", False)),
                 "increment_components": getattr(cfg.compute, "increment_components", None),
                 "periodic_axes": getattr(cfg.compute, "periodic_axes", None),
+                "horizontal_derivative": getattr(cfg.compute, "horizontal_derivative", None) or "compact6",
                 # the reader has already removed the level mean (see io_utils.open_dataset)
                 "perturbation": False,
             }
@@ -382,10 +383,10 @@ def main(argv: list[str] | None = None) -> None:
                            help="FFT normalization (use 'none' to disable normalization).")
     p_compute.add_argument("--dx", type=float, help="Grid spacing in x-direction (meters).")
     p_compute.add_argument("--dy", type=float, help="Grid spacing in y-direction (meters).")
-    p_compute.add_argument("--transfer-form", choices=["invariant", "flux", "conservative"],
+    p_compute.add_argument("--transfer-form", choices=["conservative", "flux"],
                            help="Formulation of the nonlinear spectral transfers: "
                                 "'conservative' (default; skew-symmetric: sums to zero over "
-                                "wavenumbers on periodic axes), 'flux' or 'invariant'.")
+                                "wavenumbers) or 'flux'.")
     p_compute.add_argument("--periodic-axes", type=_csv_or_list,
                            help="Horizontal axes on which the data are periodic: 'auto' "
                                 "(default; detected from the jump between the last and first "
@@ -433,9 +434,32 @@ def main(argv: list[str] | None = None) -> None:
                    "spectral_budget: no k = 0 bin (default; mf_* and lf0_* give the k = 0 "
                    "values of the interior and lateral terms).")
 
+    p_compute.add_argument("--spectra-extension", choices=["taper", "none"],
+                           help="spectral_budget energy spectra (hke, rke, dke, vke, ape) on "
+                                "bounded axes: of the fields tapered (taper, default; DPSS) or "
+                                "as they are (none). The budget terms are never tapered.")
+    p_compute.add_argument("--precision", choices=["float64", "float32"],
+                           help="Floating-point type of the fields: float64 (default; the budget "
+                                "closes to double-precision round-off) or float32 (half the "
+                                "memory).")
+    p_compute.add_argument("--energy-split", choices=["helmholtz", "proxy"],
+                           help="rke and dke: Fourier projection of the wind (helmholtz, "
+                                "default; RKE + DKE = HKE in every mode) or spectra of "
+                                "vorticity and divergence over 2 k^2 (proxy).")
+    p_compute.add_argument("--reference-divergence", choices=["anelastic", "pseudo_incompressible"],
+                           help="spectral_budget compressibility terms relative to the anelastic "
+                                "divergence (anelastic, default) or the pseudo-incompressible "
+                                "divergence (pseudo_incompressible: J_p = F_p d/dz ln rho, so "
+                                "the vertical pressure work integrates to boundary fluxes, and "
+                                "stratification terms strat_hke, strat_vke, strat_ape).")
+
     _add_bool_pair(p_compute, "rechunk-spatial", "rechunk_spatial",
                    "Force single spatial chunks for FFTs (recommended).",
                    "Skip spatial rechunking (faster, less stable for FFT).")
+
+    p_compute.add_argument("--horizontal-derivative", choices=["fd2", "compact6"],
+                           help="Horizontal derivatives: compact sixth order (compact6, default; uniform axes "
+                                "with at least 7 points) or second order (fd2).")
 
     _add_bool_pair(p_compute, "divergence-correction", "divergence_correction",
                    "scale_transfer: subtract the dilatational exchange C_ell of horizontally "

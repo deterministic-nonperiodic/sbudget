@@ -14,7 +14,7 @@ from .cf_coords import _cf_guess
 from .cf_coords import _is_z, is_geographic_grid, _coord_is_meter, get_spatial_dims
 from .cf_coords import convert_units, check_convert_units
 from .memory_manager import CacheManager
-from .numeric_tools import vertical_derivative
+from .numeric_tools import vertical_derivative, domain_mean
 
 _global_attrs = {'source': 'git@github.com:deterministic-nonperiodic/sbudget.git',
                  'institution': 'Leibniz Institute for Atmospheric Physics (IAP)',
@@ -164,8 +164,13 @@ def open_dataset(cfg, verbose=False) -> xr.Dataset:
         engine = getattr(cfg.input, "engine", None)
         ds = xr.open_mfdataset(p, chunks=initial_chunks, engine=engine)
 
-    # unify data type
-    ds = ds.astype("float32")
+    # unify data type: float64 by default, so that the budget closes to double-precision
+    # round-off (the interior transfers sum to zero to ~1e-15 of their size, against ~1e-8 with
+    # float32 arithmetic); compute.precision = "float32" halves the memory of the fields
+    precision = str(getattr(cfg.compute, "precision", None) or "float64")
+    if precision not in ("float64", "float32"):
+        raise ValueError(f"precision must be 'float64' or 'float32', not {precision!r}")
+    ds = ds.astype(precision)
 
     # Rename dataset variables to logical names used by the code
     rename = {}
@@ -239,11 +244,11 @@ def open_dataset(cfg, verbose=False) -> xr.Dataset:
                                     keep_native_w=(mode == "spectral_budget"))
 
     # Perturbation frame for scale_transfer: remove the level-mean horizontal wind first, so
-    # that ∂z below is the derivative of the perturbation
+    # that ∂z below is the derivative of the perturbation. The area mean (cos(lat)-weighted on
+    # lon-lat grids), as in inter_scale_kinetic_energy_transfer
     if mode == "scale_transfer" and getattr(cfg.compute, "perturbation", False):
-        y_d, x_d = get_spatial_dims(ds)
-        ds["u"] = ds["u"] - ds["u"].mean((y_d, x_d))
-        ds["v"] = ds["v"] - ds["v"].mean((y_d, x_d))
+        ds["u"] = ds["u"] - domain_mean(ds["u"])
+        ds["v"] = ds["v"] - domain_mean(ds["v"])
 
     # The vertical-advection term of scale_transfer needs ∂z of each velocity component on the
     # selected levels: differentiate the full column first (the centred operator of the

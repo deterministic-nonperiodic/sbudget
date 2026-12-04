@@ -8,13 +8,14 @@ from .constants import cp, Omega, epsilon, g
 from .memory_manager import ensure_optimal_chunking
 from .numeric_tools import domain_mean, stack_vector, rotate_vector
 from .numeric_tools import horizontal_advection, horizontal_gradient, skew_symmetric_advection
-from .numeric_tools import mark_periodic
+from .numeric_tools import mark_periodic, mark_horizontal_derivative
 from .grid_utils import resolve_periodic_axes
 from .numeric_tools import horizontal_divergence, relative_vorticity
 from .spectral_primitives import horizontal_wavenumber_magnitude, isotropize, dc_component
+from .spectral_primitives import horizontal_wavenumbers
 from .spectral_primitives import scalar_spectrum, scalar_cross_spectrum, vector_cross_spectrum
-from .spectral_primitives import SPECTRAL_CFG
-from .thermodynamics import hydrostatic_exner_function
+from .spectral_primitives import SPECTRAL_CFG, taper_bounded
+from .thermodynamics import hydrostatic_exner_function, reference_time_derivative
 from .thermodynamics import potential_temperature, exner_function, density, lorenz_parameter
 from .vertical import (is_lorenz_staggered, interp_full_to_half, diff_full_to_half,
                        half_to_full_mean, diff_half_to_full)
@@ -26,12 +27,16 @@ from .vertical import (is_lorenz_staggered, interp_full_to_half, diff_full_to_ha
 _BUDGET_UNITS = "watt / kilogram"
 
 _BUDGET_META = {
+    "ref_ape": ("ape_reference_evolution",
+                "APE tendency due to evolving reference temperature and norm", _BUDGET_UNITS),
     "hke": ("horizontal_kinetic_energy_spectrum",
             "Spectrum of horizontal kinetic energy per unit mass", "m**2 / s**2"),
     "rke": ("rotational_kinetic_energy_spectrum",
-            "Spectrum of rotational kinetic energy per unit mass", "m**2 / s**2"),
+            "Rotational kinetic energy per unit mass (Helmholtz split of the wind, or the "
+            "derivative-based proxy; see the attribute energy_split)", "m**2 / s**2"),
     "dke": ("divergent_kinetic_energy_spectrum",
-            "Spectrum of divergent kinetic energy per unit mass", "m**2 / s**2"),
+            "Divergent kinetic energy per unit mass (Helmholtz split of the wind, or the "
+            "derivative-based proxy; see the attribute energy_split)", "m**2 / s**2"),
     "vke": ("vertical_kinetic_energy_spectrum",
             "Spectrum of vertical kinetic energy per unit mass", "m**2 / s**2"),
     "ape": ("available_potential_energy_spectrum",
@@ -120,6 +125,24 @@ _BUDGET_META = {
                "Horizontal pressure work by potential temperature perturbations", _BUDGET_UNITS),
     "np_vke": ("nonlinear_pressure_work_vke",
                "Vertical pressure work by potential temperature perturbations", _BUDGET_UNITS),
+    "strat_hke": ("hke_stratification_term",
+                  "Stratification term of the HKE budget, F_h d/dz ln theta_mean", _BUDGET_UNITS),
+    "strat_vke": ("vke_stratification_term",
+                  "Stratification term of the VKE budget, F_z d/dz ln theta_mean", _BUDGET_UNITS),
+    "strat_ape": ("ape_stratification_term",
+                  "Stratification term of the APE budget, F_A d/dz ln theta_mean", _BUDGET_UNITS),
+    "rho_mean": ("air_density", "Horizontal domain mean of density", "kg m-3"),
+    "theta_mean": ("air_potential_temperature", "Horizontal domain mean of potential temperature",
+                   "K"),
+}
+
+# long names that depend on the reference divergence (pseudo_incompressible_regrouping)
+_PSEUDO_INCOMPRESSIBLE_LONG_NAMES = {
+    "div_hke": "Divergence contribution to HKE budget (pseudo-incompressible departure)",
+    "div_vke": "Divergence contribution to VKE budget (pseudo-incompressible departure)",
+    "div_ape": "Divergence contribution to APE budget (pseudo-incompressible departure)",
+    "div_pres": "Pressure work by the pseudo-incompressible-departure divergence",
+    "j_pres": "Reference-density term of the vertical pressure flux, F_p d/dz ln rho_mean",
 }
 
 
@@ -183,18 +206,30 @@ def available_potential_energy_spectra(theta_prime: xr.DataArray, gamma: xr.Data
 
 
 @budget_metadata
+def ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t, name="ref_ape"):
+    """Reference evolution, not interscale transfer: gamma_t |theta'|²/2
+    minus gamma (theta', theta_mean_t), with the same spectral preprocessing.
+    """
+    return (0.5 * gamma_t * scalar_spectrum(theta_prime)
+            - gamma * scalar_cross_spectrum(
+                theta_prime, xr.ones_like(theta_prime) * theta_mean_t)).rename(name)
+
+
+@budget_metadata
 def divergent_kinetic_energy_spectra(divergence: xr.DataArray, dx: float, dy: float,
                                      name="dke") -> xr.DataArray:
-    """Divergent kinetic energy per unit mass spectrum: DKE = ½ |∂|² / k²."""
+    """Derivative-based divergent energy proxy: DKE = ½ |∂|² / k² for k > 0; DC = 0."""
     dke = scalar_spectrum(divergence)
 
     # recover original grid size
-    nx, ny = 2 * (dke['kx'].size - 1), dke['ky'].size
+    nx, ny = int(dke['nx_grid']), dke.sizes['ky']
 
     # Scale by 2 k²
     kh = horizontal_wavenumber_magnitude(nx, ny, dx, dy)
 
-    dke = 0.5 * dke / kh.clip(min=epsilon) ** 2
+    k2 = xr.DataArray(kh ** 2, dims=("ky", "kx"))
+    # Inverse Laplacian is undefined at DC; this proxy excludes the mean flow.
+    dke = (0.5 * dke / k2.where(k2 > 0)).where(k2 > 0, 0.0)
 
     return dke.rename(name)
 
@@ -202,17 +237,46 @@ def divergent_kinetic_energy_spectra(divergence: xr.DataArray, dx: float, dy: fl
 @budget_metadata
 def rotational_kinetic_energy_spectra(vorticity: xr.DataArray, dx: float, dy: float,
                                       name="rke") -> xr.DataArray:
-    """Rotational kinetic energy per unit mass spectrum: RKE = ½ |ζ|² / k²."""
+    """Derivative-based rotational energy proxy: RKE = ½ |ζ|² / k² for k > 0; DC = 0."""
     rke = scalar_spectrum(vorticity)
 
     # recover original grid size
-    nx, ny = 2 * (rke['kx'].size - 1), rke['ky'].size
+    nx, ny = int(rke['nx_grid']), rke.sizes['ky']
 
     # Scale by 2 k²
     kh = horizontal_wavenumber_magnitude(nx, ny, dx, dy)
-    rke = 0.5 * rke / kh.clip(min=epsilon) ** 2
+    k2 = xr.DataArray(kh ** 2, dims=("ky", "kx"))
+    # Inverse Laplacian is undefined at DC; this proxy excludes the mean flow.
+    rke = (0.5 * rke / k2.where(k2 > 0)).where(k2 > 0, 0.0)
 
     return rke.rename(name)
+
+
+def helmholtz_kinetic_energy_spectra(u: xr.DataArray, v: xr.DataArray, dx: float, dy: float,
+                                     names=("rke", "dke")) -> tuple[xr.DataArray, xr.DataArray]:
+    """Exact Helmholtz split of HKE on a periodic domain: the divergent part of each Fourier mode
+    is its projection on k, the rotational part the rest,
+
+        DKE = ½ |k·û|² / k²,   RKE = ½ |k × û|² / k²,   k > 0; DC = 0,
+
+    from the spectra and co-spectrum of u and v (|k·û|² = kx²|û|² + ky²|v̂|² + 2 kx ky Re(û* v̂)),
+    so that, with the weighting of kinetic_energy_spectra, RKE + DKE = HKE in every mode with
+    k > 0. No derivative is taken, so there is no stencil response. Exact only along periodic
+    axes: on a bounded axis the edge jump leaks into both parts.
+    """
+    s_uu, s_vv = scalar_spectrum(u), scalar_spectrum(v)
+    c_uv = scalar_cross_spectrum(u, v)
+    nx, ny = int(s_uu["nx_grid"]), s_uu.sizes["ky"]
+    kx1, ky1 = horizontal_wavenumbers(nx, ny, dx, dy)
+    kx, ky = xr.DataArray(kx1, dims=("kx",)), xr.DataArray(ky1, dims=("ky",))
+    k2 = ky ** 2 + kx ** 2
+    cross = 2.0 * kx * ky * c_uv
+    dke = 0.5 * (kx ** 2 * s_uu + ky ** 2 * s_vv + cross)
+    rke = 0.5 * (kx ** 2 * s_vv + ky ** 2 * s_uu - cross)
+    rke, dke = ((p / k2.where(k2 > 0)).where(k2 > 0, 0.0).transpose(*s_uu.dims)
+                for p in (rke, dke))
+    return (_set_budget_metadata(rke.rename(names[0]), names[0]),
+            _set_budget_metadata(dke.rename(names[1]), names[1]))
 
 
 @budget_metadata
@@ -266,47 +330,6 @@ def nonlinear_hke_transfer_flux(
     t_shear = 0.5 * vector_cross_spectrum(wind_shear, w * wind)  # ½⟨∂z U, w U⟩
 
     pi_nke = t_adv + t_shear
-
-    return pi_nke.rename(name)
-
-
-@budget_metadata
-def nonlinear_hke_transfer_invariant(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
-                                     divergence: xr.DataArray, vorticity: xr.DataArray,
-                                     name="pi_nke") -> xr.DataArray:
-    """Invariant-form nonlinear KE transfer (Augier & Lindborg 2013, Eq. A2).
-
-    Works in the current workflow using xarray stacking and spectral primitives:
-    - Build horizontal vectors with a ``comp={u,v}`` dimension
-    - Use physical-space gradients and shears
-    - Convert to spectral space via component-wise cross spectra and sum
-    """
-
-    # Physical-space kinetic energy and its horizontal gradient (vector)
-    hke_phys = 0.5 * (u ** 2 + v ** 2)
-
-    grad_hke = stack_vector(*horizontal_gradient(hke_phys), name="grad_hke")
-
-    # Wind vector and vertical shear vector
-    wind = stack_vector(u, v, name="wind")
-    wind_shear = stack_vector(u.differentiate('z', edge_order=2),
-                              v.differentiate('z', edge_order=2),
-                              name="wind_shear")
-
-    # Divergence and vorticity. Compute if any is absent for consistency.
-    if divergence is None or vorticity is None:
-        divergence = horizontal_divergence(u, v)
-        vorticity = relative_vorticity(u, v)
-
-    # Rotational form advection vector
-    advection = grad_hke + vorticity * rotate_vector(wind)
-    advection += (divergence * wind + w * wind_shear) / 2.0
-
-    # Nonlinear spectral transfer (antisymmetric vertical part: see nonlinear_hke_transfer_flux)
-    adv_transfer = - vector_cross_spectrum(wind, advection)
-    vertical_transport = 0.5 * vector_cross_spectrum(wind_shear, w * wind)
-
-    pi_nke = adv_transfer + vertical_transport
 
     return pi_nke.rename(name)
 
@@ -558,10 +581,13 @@ def conversion_ape(theta_mean: xr.DataArray, theta_prime: xr.DataArray, w: xr.Da
 #
 # Per unit mass, the advective tendency of X splits exactly into
 #     -(X, u·∇X + w ∂z X)_k = t_X + ∂z F_X + J_X + Div_X,
-# with the anelastic-departure divergence D = ∇·v + w ∂z ln ρ̄ (zero for anelastic flow) and
-#     Div_X = ½ (X, X D)_k,   J_X = F_X ∂z ln ρ̄   (J_A = F_A ∂z ln(ρ̄/γ) for APE).
+# with the anelastic-departure divergence χ_a = ∇·v + w ∂z ln ρ̄ (zero for anelastic flow) and
+#     Div_X = ½ (X, X χ_a)_k,   J_X = F_X ∂z ln ρ̄   (J_A = F_A ∂z ln(ρ̄/γ) for APE).
 # Then ∂z F_X + J_X = ρ̄⁻¹ ∂z(ρ̄ F_X) for HKE and VKE (γ ρ̄⁻¹ ∂z(ρ̄ F_A / γ) for APE), so the
 # density-weighted layer integrals of the HKE and VKE flux terms reduce to boundary fluxes ρ̄ F.
+# With reference_divergence = "pseudo_incompressible" the Div terms are taken relative to the
+# pseudo-incompressible divergence χ = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = χ_a + w ∂z ln θ̄ instead (see
+# pseudo_incompressible_regrouping).
 # --------------------------------------------------------------------------------------------------
 def _ddz_log_rho_mean(rho: xr.DataArray) -> xr.DataArray:
     """∂z ln ρ̄ with ρ̄ the horizontal domain mean of density."""
@@ -572,7 +598,7 @@ def anelastic_divergence(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                          divergence: xr.DataArray = None,
                          rho: xr.DataArray = None,
                          dzw: xr.DataArray = None) -> xr.DataArray:
-    """D = ∇·v + w ∂z ln ρ̄ = ρ̄⁻¹ ∇·(ρ̄ v). Without rho, returns the full 3-D divergence ∇·v.
+    """χ_a = ∇·v + w ∂z ln ρ̄ = ρ̄⁻¹ ∇·(ρ̄ v). Without rho, returns the full 3-D divergence ∇·v.
 
     ``dzw`` is ∂w/∂z on full levels; on Lorenz-staggered grids pass the compact difference of the
     native half-level w (vertical.diff_half_to_full). Otherwise it is the centred difference of w.
@@ -595,10 +621,10 @@ def anelastic_divergence(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_hke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                    divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_hke") -> xr.DataArray:
-    """Compressibility term of the HKE budget: ½(U, U D)_k.
+    """Compressibility term of the HKE budget: ½(U, U χ_a)_k.
 
-    With ``rho``, D is the anelastic-departure divergence ρ̄⁻¹∇·(ρ̄v), consistent with
-    J_h = F_h ∂z ln ρ̄. Without ``rho``, D = ∇·v and J_h must be omitted.
+    With ``rho``, χ_a is the anelastic-departure divergence ρ̄⁻¹∇·(ρ̄v), consistent with
+    J_h = F_h ∂z ln ρ̄. Without ``rho``, χ_a = ∇·v and J_h must be omitted.
     """
     wind = stack_vector(u, v, name="wind")
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
@@ -612,7 +638,7 @@ def divergence_hke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_vke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                    divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_vke") -> xr.DataArray:
-    """Compressibility term of the VKE budget: ½(w, w D)_k (see divergence_hke)."""
+    """Compressibility term of the VKE budget: ½(w, w χ_a)_k (see divergence_hke)."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_vke = 0.5 * scalar_cross_spectrum(w, w * div_d)
@@ -624,7 +650,7 @@ def divergence_vke(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
 def divergence_ape(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray, theta_prime: xr.DataArray,
                    gamma: xr.DataArray, divergence: xr.DataArray, rho: xr.DataArray = None,
                    dzw: xr.DataArray = None, name="div_ape") -> xr.DataArray:
-    """Compressibility term of the APE budget: ½γ(θ', θ' D)_k (see divergence_hke)."""
+    """Compressibility term of the APE budget: ½γ(θ', θ' χ_a)_k (see divergence_hke)."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_ape = 0.5 * gamma * scalar_cross_spectrum(theta_prime, theta_prime * div_d)
@@ -685,7 +711,7 @@ def nonconservative_adiabatic_ape(theta_prime: xr.DataArray, gamma: xr.DataArray
 # pressure work on HKE, -c_p (U, θ ∇h π')_k, splits exactly into
 #     ∂z F_p + J_p + C_{A→h} + Div_p + N_h,
 #     F_p = -c_p θ̄ (w, π')_k,  J_p = F_p ∂z ln(ρ̄/θ̄),  C_{A→h} = c_p θ̄ (w, ∂z π')_k,
-#     Div_p = c_p θ̄ (π', D)_k,  N_h = -c_p (U, θ' ∇h π')_k.
+#     Div_p = c_p θ̄ (π', χ_a)_k,  N_h = -c_p (U, θ' ∇h π')_k.
 # For VKE, (w, -c_p θ ∂z π - g)_k = C_{A→z} + N_z with N_z = -c_p (w, θ' ∂z π')_k.
 # --------------------------------------------------------------------------------------------------
 @budget_metadata
@@ -693,7 +719,7 @@ def pressure_divergence_work(u: xr.DataArray, v: xr.DataArray, w: xr.DataArray,
                              divergence: xr.DataArray, rho: xr.DataArray,
                              theta_mean: xr.DataArray, exner: xr.DataArray,
                              dzw: xr.DataArray = None, name="div_pres") -> xr.DataArray:
-    """Pressure work by the anelastic-departure divergence: c_p θ̄ (π', D)_k."""
+    """Pressure work by the anelastic-departure divergence: c_p θ̄ (π', χ_a)_k."""
     div_d = anelastic_divergence(u, v, w, divergence, rho, dzw)
 
     div_pres = cp * theta_mean * scalar_cross_spectrum(exner, div_d)
@@ -710,6 +736,48 @@ def nonconservative_adiabatic_pressure(vf_pres: xr.DataArray, rho: xr.DataArray,
     j_pres = vf_pres * ddz
 
     return j_pres.rename(name)
+
+
+# --------------------------------------------------------------------------------------------------
+# Pseudo-incompressible grouping of the reference-profile terms
+#
+# The sums above are exact for any reference divergence. With the pseudo-incompressible
+# divergence χ = (ρ̄θ̄)⁻¹∇·(ρ̄θ̄v) = χ_a + w ∂z ln θ̄ (Durran 1989), and F_X = -½(X, X w)_k,
+#     ½(X, X χ_a)_k = ½(X, X χ)_k + S_X,               S_X = F_X ∂z ln θ̄,
+#     c_p θ̄(π', χ_a)_k = c_p θ̄(π', χ)_k + F_p ∂z ln θ̄.
+# The second moves F_p ∂z ln θ̄ into J_p, which becomes F_p ∂z ln ρ̄: then
+# ∂z F_p + J_p = ρ̄⁻¹∂z(ρ̄ F_p), and the density-weighted layer integral of the vertical pressure
+# work is the difference of the boundary fluxes ρ̄ F_p, the vertical energy flux of gravity waves.
+# The stratification terms S_X (X = HKE, VKE, APE) are reported separately: they are not flux
+# divergences, and not small where the stratification is strong. The anelastic grouping instead
+# leaves -ρ̄ F_p ∂z ln θ̄ = c_p ρ̄ (w, π')_k dθ̄/dz in J_p, the energy source that the anelastic
+# continuity equation adds to the energy equation of linear gravity waves (Durran 1989, Sec. 5).
+#
+# The regrouping uses the same F_X as the J terms, so every sum is unchanged. On collocated grids
+# the new Div_X and Div_p are then exactly the co-spectra with χ; on Lorenz-staggered grids the
+# fluxes are formed at half levels and they differ from the collocated co-spectra with χ by the
+# vertical discretization.
+# --------------------------------------------------------------------------------------------------
+REFERENCE_DIVERGENCES = ("anelastic", "pseudo_incompressible")
+
+
+def pseudo_incompressible_regrouping(terms: dict, theta_mean: xr.DataArray) -> dict:
+    """Regroup anelastic-grouped terms with χ = χ_a + w ∂z ln θ̄.
+
+    ``terms`` holds vf_hke, vf_vke, vf_ape, vf_pres, div_hke, div_vke, div_ape, div_pres and
+    j_pres (2-D or isotropic spectra, all alike). Returns the new div_*, j_pres and the
+    stratification terms strat_hke, strat_vke, strat_ape. The sum of the terms is unchanged.
+    """
+    ddz_ln_theta = np.log(theta_mean).differentiate("z", edge_order=2)
+    out = {}
+    for key in ("hke", "vke", "ape"):
+        strat = terms[f"vf_{key}"] * ddz_ln_theta
+        out[f"strat_{key}"] = strat.rename(f"strat_{key}")
+        out[f"div_{key}"] = (terms[f"div_{key}"] - strat).rename(f"div_{key}")
+    theta_work = terms["vf_pres"] * ddz_ln_theta
+    out["j_pres"] = (terms["j_pres"] + theta_work).rename("j_pres")
+    out["div_pres"] = (terms["div_pres"] - theta_work).rename("div_pres")
+    return out
 
 
 @budget_metadata
@@ -841,6 +909,15 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     for d, (ratio, status) in report.items():
         print(f"[budget] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     ds = mark_periodic(ds.copy(), periodic)
+    derivative_scheme = getattr(cfg.compute, "horizontal_derivative", None) or "compact6"
+    ds = mark_horizontal_derivative(ds, derivative_scheme)
+
+    # Reference divergence of the compressibility terms: "anelastic" (default) or
+    # "pseudo_incompressible" (see pseudo_incompressible_regrouping)
+    reference_divergence = str(getattr(cfg.compute, "reference_divergence", None) or "anelastic")
+    if reference_divergence not in REFERENCE_DIVERGENCES:
+        raise ValueError(f"reference_divergence must be one of {REFERENCE_DIVERGENCES}, "
+                         f"not {reference_divergence!r}")
 
     # Get wind field, variable names are normalized to logical names.
     u = ds["u"]
@@ -880,8 +957,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     divergence = ds.get("divergence", None)
     vorticity = ds.get("vorticity", None)
 
-    # Divergence and vorticity. Compute if any is absent for numerical consistency.
-    if divergence is None or vorticity is None:
+    # Recompute with the chosen operator instead of mixing stored derivatives.
+    if derivative_scheme != "fd2" or divergence is None or vorticity is None:
         divergence = horizontal_divergence(u, v)
         vorticity = relative_vorticity(u, v)
 
@@ -889,6 +966,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     theta_mean = domain_mean(theta)
     theta_prime = theta - theta_mean
     gamma = lorenz_parameter(theta_mean)
+    gamma_t, reference_status = reference_time_derivative(gamma)
+    theta_mean_t, _ = reference_time_derivative(theta_mean)
 
     # Lorenz-staggered input (native half-level w): use the grid's own vertical operators for
     # dw/dz, the vertical fluxes and the pressure-work conversions (see budget.vertical)
@@ -917,40 +996,67 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         return isotropize(spectrum, dx, dy, nyquist=nyquist_cutoff, cumulative=cumulative,
                           include_dc=include_k0)
 
-    # --- spectra: 2D HKE, RKE, and DKE and isotropic 1D ---
-    hke_2d = kinetic_energy_spectra(u, v, name="hke")
-    hke_1d = _iso(hke_2d, dx, dy, cumulative=False)  # non-cumulative HKE spectra
+    # --- energy spectra on bounded axes (spectra_extension): the jump between the two ends of a
+    # bounded axis leaks into every wavenumber of HKE, VKE and APE.
+    #   "taper" (default): fields tapered along the bounded axes (taper_bounded; DPSS), which
+    #       makes them periodic;
+    #   "none": the fields as they are.
+    # Only the energy spectra: the budget terms are not tapered, so that their sums over k remain
+    # the domain integrals of the original fields.
+    spectra_extension = str(getattr(cfg.compute, "spectra_extension", "taper") or "none")
+    if spectra_extension not in ("taper", "none"):
+        raise ValueError(f"spectra_extension must be 'taper' or 'none', not {spectra_extension!r}")
+    treated = ([d for d in (y_dim, x_dim) if d not in periodic]
+               if spectra_extension == "taper" else [])
+    if treated:
+        print(f"[budget] energy spectra of fields tapered along {', '.join(treated)}")
+        u_e, v_e, w_e, theta_e = (taper_bounded(f, treated) for f in (u, v, w, theta_prime))
+    else:
+        u_e, v_e, w_e, theta_e = u, v, w, theta_prime
 
-    # wavenumber kappa² = k² + l² [m**-2]
-    # RKE and DKE spectra
-    rke_2d = rotational_kinetic_energy_spectra(vorticity, dx, dy)
-    rke_1d = _iso(rke_2d, dx, dy, cumulative=False)
+    def _iso_energy(spectrum):
+        return isotropize(spectrum, dx, dy, nyquist=nyquist_cutoff, include_dc=include_k0)
 
-    dke_2d = divergent_kinetic_energy_spectra(divergence, dx, dy)
-    dke_1d = _iso(dke_2d, dx, dy, cumulative=False)
+    # --- spectra: 2D HKE, RKE, and DKE and isotropic 1D (not cumulative) ---
+    hke_1d = _iso_energy(kinetic_energy_spectra(u_e, v_e, name="hke"))
 
-    # --- spectra: 2D VKE and isotropic 1D ---
-    vke_2d = vertical_kinetic_energy_spectra(w, name="vke")
-    vke_1d = _iso(vke_2d, dx, dy, cumulative=False)  # non-cumulative VKE spectra
+    # RKE and DKE (energy_split):
+    #   "helmholtz" (default): each Fourier mode of the wind split into its projection on k
+    #       (divergent) and the rest (rotational), so RKE + DKE = HKE in every mode. The fields
+    #       of the spectra are periodic on every axis (periodic, or tapered above);
+    #   "proxy": spectra of vorticity and divergence divided by 2 kappa², kappa² = k² + l²,
+    #       which carry the response of the horizontal derivative (RKE + DKE < HKE near the
+    #       grid scale, by sin²(k dx)/(k dx)² for FD2).
+    energy_split = str(getattr(cfg.compute, "energy_split", "helmholtz") or "helmholtz")
+    if energy_split not in ("helmholtz", "proxy"):
+        raise ValueError(f"energy_split must be 'helmholtz' or 'proxy', not {energy_split!r}")
+    if energy_split == "helmholtz":
+        rke_2d, dke_2d = helmholtz_kinetic_energy_spectra(u_e, v_e, dx, dy)
+    else:
+        vorticity_e, divergence_e = ((relative_vorticity(u_e, v_e), horizontal_divergence(u_e, v_e))
+                                     if treated else (vorticity, divergence))
+        rke_2d = rotational_kinetic_energy_spectra(vorticity_e, dx, dy)
+        dke_2d = divergent_kinetic_energy_spectra(divergence_e, dx, dy)
+    rke_1d, dke_1d = _iso_energy(rke_2d), _iso_energy(dke_2d)
 
-    # --- spectra: 2D APE and isotropic 1D ---
-    ape_2d = available_potential_energy_spectra(theta_prime, gamma, name="ape")
-    ape_1d = _iso(ape_2d, dx, dy, cumulative=False)  # non-cumulative APE spectra
+    # --- spectra: VKE and APE ---
+    vke_1d = _iso_energy(vertical_kinetic_energy_spectra(w_e, name="vke"))
+    ape_1d = _iso_energy(available_potential_energy_spectra(theta_e, gamma, name="ape"))
 
     # ----- Calculate nonlinear spectral transfer → π(HKE) -----
-    # "conservative" (default; skew-symmetric, sums to zero on periodic axes) | "flux" | "invariant"
+    # "conservative" (default; skew-symmetric, sums to zero on periodic axes) | "flux"
     transfer_mode = getattr(cfg.compute, "transfer_form", None) or "conservative"
-    if transfer_mode not in ("flux", "conservative", "invariant"):
-        raise ValueError(f"transfer_form {transfer_mode!r}: expected flux, conservative or "
-                         "invariant")
+    if transfer_mode == "invariant":
+        raise ValueError("transfer_form 'invariant' has been removed: it equals the other forms "
+                         "in the continuum, conserves only on periodic axes and does not fit the "
+                         "interior/lateral split; use 'conservative' (default) or 'flux'")
+    if transfer_mode not in ("flux", "conservative"):
+        raise ValueError(f"transfer_form {transfer_mode!r}: expected conservative or flux")
     conservative = transfer_mode == "conservative"
 
     # --- NONLINEAR SPECTRAL TRANSFER (pi_nke, pi_vke, pi_ape) ---
-    if transfer_mode == "invariant":
-        pi_nke_2d = nonlinear_hke_transfer_invariant(u, v, w, divergence, vorticity, name="pi_nke")
-    else:
-        pi_nke_2d = nonlinear_hke_transfer_flux(u, v, w, divergence, conservative=conservative,
-                                                name="pi_nke")
+    pi_nke_2d = nonlinear_hke_transfer_flux(u, v, w, divergence, conservative=conservative,
+                                            name="pi_nke")
 
     # Lateral split: pi_* is the interior transfer (sums to zero over wavenumbers on any domain),
     # lf_* the lateral flux divergence (zero on periodic axes); pi_* + lf_* is the full transfer.
@@ -1067,7 +1173,7 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         np_vke_2d = nonlinear_pressure_work_vke(w, theta_prime, exner_prime, name="np_vke")
     np_vke = _iso(np_vke_2d, dx, dy, cumulative=cumulative)
 
-    # --- COMPRESSIBILITY TERMS: D = ρ̄⁻¹∇·(ρ̄v), consistent with the J terms above ---
+    # --- COMPRESSIBILITY TERMS: χ_a = ρ̄⁻¹∇·(ρ̄v), consistent with the J terms above ---
     div_hke_2d = divergence_hke(u, v, w, divergence, rho=rho, dzw=dzw, name="div_hke")
     div_hke = _iso(div_hke_2d, dx, dy, cumulative=cumulative)
 
@@ -1078,27 +1184,59 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                 name="div_ape")
     div_ape = _iso(div_ape_2d, dx, dy, cumulative=cumulative)
 
+    # --- REFERENCE DIVERGENCE: anelastic χ_a (default) or pseudo-incompressible χ (regrouped; the
+    # isotropic spectra are linear in the 2-D ones and the factor depends on z only) ---
+    strat_hke = strat_vke = strat_ape = None
+    if reference_divergence == "pseudo_incompressible":
+        pi = pseudo_incompressible_regrouping(
+            {"vf_hke": vf_hke, "vf_vke": vf_vke, "vf_ape": vf_ape, "vf_pres": vf_pres,
+             "div_hke": div_hke, "div_vke": div_vke, "div_ape": div_ape, "div_pres": div_pres,
+             "j_pres": j_pres}, theta_mean)
+        div_hke, div_vke, div_ape = pi["div_hke"], pi["div_vke"], pi["div_ape"]
+        div_pres, j_pres = pi["div_pres"], pi["j_pres"]
+        strat_hke, strat_vke, strat_ape = pi["strat_hke"], pi["strat_vke"], pi["strat_ape"]
+
+    ref_ape = None
+    if gamma_t is not None and theta_mean_t is not None:
+        ref_ape = _iso(ape_reference_tendency(theta_prime, gamma, gamma_t, theta_mean_t),
+                       dx, dy, cumulative=cumulative)
+
     # --- ASSEMBLE ---
-    fluxes = [hke_1d, rke_1d, dke_1d, vke_1d, ape_1d,
+    fluxes = [ref_ape, hke_1d, rke_1d, dke_1d, vke_1d, ape_1d,
               pi_nke, pi_lke, pi_vke, pi_ape, vfd_dke, vfd_vke, vfd_ape,
               j_hke, j_vke, j_ape, vf_hke, vf_vke, vf_ape, cad, caz,
               vf_pres, vfd_pres, j_pres, div_pres, np_hke, np_vke,
               div_hke, div_vke, div_ape, lf_hke, lf_vke, lf_ape, lf_pres,
-              mf_hke, mf_vke, mf_ape, lf0_hke, lf0_vke, lf0_ape, lf0_pres]
+              mf_hke, mf_vke, mf_ape, lf0_hke, lf0_vke, lf0_ape, lf0_pres,
+              strat_hke, strat_vke, strat_ape,
+              domain_mean(rho).rename("rho_mean"), theta_mean.rename("theta_mean")]
 
     # Filter out None and assemble into Dataset. Metadata by output name: terms built outside the
     # decorated functions (staggered vertical terms, flux divergences) would otherwise keep the
     # attributes of their inputs.
     fluxes = xr.Dataset({da.name: _set_budget_metadata(da, da.name)
                          for da in fluxes if da is not None})
+    if reference_divergence == "pseudo_incompressible":
+        for name, long_name in _PSEUDO_INCOMPRESSIBLE_LONG_NAMES.items():
+            fluxes[name].attrs["long_name"] = long_name
 
     # settings that determine how the output is read (netCDF attributes cannot be boolean)
     fluxes.attrs.update({
+        "ape_reference": "instantaneous horizontal mean theta; gamma from its stratification",
+        "ape_reference_tendency": reference_status,
+        "exner_reference": "hydrostatic integration from mean Exner at lowest analyzed height",
         "cumulative": int(bool(cumulative)),
         "nyquist_cutoff": int(nyquist_cutoff),
         "include_k0": int(include_k0),
         "transfer_form": str(transfer_mode),
+        "horizontal_derivative": derivative_scheme,
+        "horizontal_derivative_boundary": "cyclic or explicit sixth-order ends" if derivative_scheme == "compact6" else "second-order",
         "periodic_axes": ",".join(sorted(periodic)) or "none",
+        "energy_spectra_extension": spectra_extension if treated else "none",
+        "energy_spectra_treated_axes": ",".join(treated) or "none",
+        "energy_split": energy_split,
+        "reference_divergence": reference_divergence,
+        "precision": str(u.dtype),
         "spectral_detrend": str(SPECTRAL_CFG["detrend"]["type"]),
         "spectral_taper": int(bool(SPECTRAL_CFG["taper"]["enabled"])),
     })

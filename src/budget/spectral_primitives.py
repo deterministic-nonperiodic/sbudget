@@ -290,7 +290,9 @@ def _errico_detrend(da: xr.DataArray, dims) -> xr.DataArray:
 def weighted_mean(field: xr.DataArray, weights: xr.DataArray) -> xr.DataArray:
     """Mean of ``field`` over its horizontal dimensions with ``weights`` (broadcast to them)."""
     dims = get_spatial_dims(field)
-    w = weights.broadcast_like(field.isel({d: slice(None) for d in dims}))
+    # broadcast to the horizontal plane only: broadcast to the whole field, Dask would embed a
+    # full-size copy of the weights in the graph of every spectrum
+    w = weights.broadcast_like(field.isel({d: 0 for d in field.dims if d not in dims}, drop=True))
     return (field * w).sum(dims) / w.sum(dims)
 
 
@@ -424,6 +426,18 @@ def truncate(spectrum, truncation_scale=None):
 # Spectra (scalar / cross / vector) with pre-FFT weighting (unchanged API)
 # --------------------------------------------------------------------------------------------------
 
+def _add_at_dc(power: xr.DataArray, mean_product: xr.DataArray, ny: int) -> xr.DataArray:
+    """power plus mean_product at k = 0 (kx index 0, ky index ny // 2 of the shifted axis).
+
+    Always added, also when it is zero: testing it first (mean_product.any()) would compute the
+    whole field on a Dask array while the graph is built, once per spectrum.
+    """
+    mask = np.zeros((power.sizes["ky"], power.sizes["kx"]), dtype=bool)
+    mask[ny // 2, 0] = True
+    mask = xr.DataArray(mask, dims=("ky", "kx"))
+    return power + mean_product.where(mask, other=0.0)
+
+
 def scalar_spectrum(field: xr.DataArray) -> xr.DataArray:
     """Return 2-D power spectrum |F(k)|^2 over the last two spatial axes.
 
@@ -466,18 +480,8 @@ def scalar_spectrum(field: xr.DataArray) -> xr.DataArray:
     if "ky" not in power.dims or "kx" not in power.dims:
         power = power.rename({dims[0]: "ky", dims[1]: "kx"})
 
-    # Restore field mean in case detrended fields
-    mean_product = mu_removed * mu_removed
-    if mean_product.any():
-        # Identify the coordinate values for k=0
-        kx_dc = power['kx'].values[0]
-        ky_dc = power['ky'].values[ny // 2]  # Use the middle index for the shifted axis
-
-        # create DC index mask
-        kdc_mask = (power['kx'] == kx_dc) & (power['ky'] == ky_dc)
-
-        # Add the mean
-        power = power + mean_product.where(kdc_mask, other=0.0)
+    # Restore the field mean removed by the detrending at k = 0 (zero without detrending)
+    power = _add_at_dc(power, mu_removed * mu_removed, ny)
 
     # the rFFT length nx // 2 + 1 does not tell an odd nx from the even nx - 1: keep it
     return power.assign_coords(nx_grid=nx)
@@ -527,18 +531,8 @@ def scalar_cross_spectrum(field1: xr.DataArray, field2: xr.DataArray) -> xr.Data
     if "ky" not in power.dims or "kx" not in power.dims:
         power = power.rename({dims[0]: "ky", dims[1]: "kx"})
 
-    # Restore field mean in case detrended fields
-    mean_product = mu_removed_1 * mu_removed_2
-    if mean_product.any():
-        # Identify the coordinate values for k=0
-        kx_dc = power['kx'].values[0]
-        ky_dc = power['ky'].values[ny // 2]  # Use the middle index for the shifted axis
-
-        # create DC index mask
-        kdc_mask = (power['kx'] == kx_dc) & (power['ky'] == ky_dc)
-
-        # Add the mean
-        power = power + mean_product.where(kdc_mask, other=0.0)
+    # Restore the field means removed by the detrending at k = 0 (zero without detrending)
+    power = _add_at_dc(power, mu_removed_1 * mu_removed_2, ny)
 
     # the rFFT length nx // 2 + 1 does not tell an odd nx from the even nx - 1: keep it
     return power.assign_coords(nx_grid=nx)
@@ -565,6 +559,36 @@ def dc_component(spectrum: xr.DataArray) -> xr.DataArray:
     return dc.drop_vars([c for c in ("ky", "kx", "nx_grid") if c in dc.coords])
 
 
+def taper_bounded(field: xr.DataArray, dims) -> xr.DataArray:
+    """The field tapered along each of ``dims`` (the window of SPECTRAL_CFG["taper"] for that
+    axis, DPSS by default), rescaled so that its mean square is kept, with the axes marked
+    periodic: mean + W (f - mean) / rms(W), the mean taken with weights W².
+
+    On a bounded axis the FFT treats the domain as periodic, so the jump between the two ends
+    leaks into every wavenumber of the energy spectra; the tapered field goes to zero at both
+    ends and has no jump. The tapered field is periodic, so the Helmholtz split of a tapered wind
+    is exact (RKE + DKE = HKE in every mode). The cost is the resolution of the window: each
+    mode is spread over the width of its transform (a few of the lowest shells for DPSS with
+    NW = 2.5), and the mean square is weighted towards the centre of the domain.
+    """
+    y_dim, x_dim = get_spatial_dims(field)
+    taper_cfg = SPECTRAL_CFG.get("taper", {})
+    weight = xr.DataArray(1.0)
+    for dim in dims:
+        spec = taper_cfg.get("y" if dim == y_dim else "x", "dpss")
+        window = _make_taper(field.sizes[dim], spec)
+        window = window / np.sqrt(np.mean(window ** 2))
+        weight = weight * xr.DataArray(window, dims=dim, coords={dim: field[dim]})
+    spatial = (y_dim, x_dim)
+    w2 = (weight ** 2).broadcast_like(field.isel({d: 0 for d in field.dims if d not in spatial},
+                                                 drop=True))
+    mean = (field * w2).sum(spatial) / w2.sum(spatial)
+    out = mean + weight * (field - mean)
+    for dim in dims:
+        out = out.assign_coords({dim: (dim, field[dim].values, dict(field[dim].attrs, periodic=1))})
+    return out.transpose(*field.dims)
+
+
 def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include_dc=False,
                nx: int | None = None):
     """
@@ -581,7 +605,8 @@ def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include
     dy : float
         Physical spacing along y (meters)
     nyquist : bool
-        Whether to explicitly cut off at the Nyquist wavenumber.
+        Whether to retain only radii <= pi / max(dx, dy), including the circle.
+        False retains all radii through the Fourier-grid corners.
     nx : int, optional
         Physical size along x. nx_fft = nx // 2 + 1 holds for nx and nx + 1 alike (odd nx); without
         it, nx = 2 (nx_fft - 1) is assumed, which shifts every kx of an odd grid by nx / (nx - 1).
@@ -636,6 +661,11 @@ def _prep_bins(nx_fft: int, ny: int, dx: float, dy: float, nyquist=True, include
 
     # 2-D bin index array
     bin_idx2d = np.digitize(kh_grid, edges, right=False) - 1
+    if nyquist:
+        # Shell edges may extend past the cutoff to preserve the legacy centers.
+        # Enforce the circle independently; allow only roundoff at its boundary.
+        cutoff_tol = 8.0 * np.finfo(kh_grid.dtype).eps * nyq
+        bin_idx2d[kh_grid > nyq + cutoff_tol] = -1
     bin_idx2d[ny // 2, 0] = -1
 
     if include_dc:

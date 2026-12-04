@@ -8,7 +8,6 @@ Spectral checks use periodic fields with tapering and detrending switched off, w
 identities hold up to finite-difference error:
   * every nonlinear transfer sums to zero over wavenumbers (conservation);
   * t_h + dF_h/dz + Div_h equals the spectrum of -(u, (u.grad)u + w du/dz) (closure);
-  * the flux and invariant forms of t_h agree.
 Physical-space checks compare D_ell with a brute-force lattice evaluation of
   D_ell = 1/4 sum_s grad G_ell(s) . du |du|^2 dA,   sum_s G_ell dA = 1,
 and test zero transfer for a steady Euler flow and positive (forward) transfer across shocks.
@@ -22,11 +21,19 @@ import xarray as xr
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import budget.spectral_primitives as sp  # noqa: E402
-from budget.budget import (nonlinear_hke_transfer_flux, nonlinear_hke_transfer_invariant,  # noqa: E402
-                           nonlinear_vke_transfer, nonlinear_ape_transfer, turbulent_hke_flux,
+from budget.budget import (nonlinear_hke_transfer_flux, nonlinear_vke_transfer,  # noqa: E402
+                           nonlinear_ape_transfer, turbulent_hke_flux,
                            vertical_gradient_flux, divergence_hke)
-from budget.inter_scale_transfers import inter_scale_kinetic_energy_transfer  # noqa: E402
-from budget.numeric_tools import (horizontal_divergence, relative_vorticity,  # noqa: E402
+from budget.inter_scale_transfers import inter_scale_kinetic_energy_transfer as _transfer  # noqa: E402
+
+
+def inter_scale_kinetic_energy_transfer(data, **kwargs):
+    """The physical-space transfer with FD2 derivatives unless a test selects another scheme:
+    these tests compare with FD2 closed forms or pass FD2 divergences, which compact6 (the
+    default) rejects so as not to mix operators."""
+    kwargs.setdefault("horizontal_derivative", "fd2")
+    return _transfer(data, **kwargs)
+from budget.numeric_tools import (horizontal_divergence,  # noqa: E402
                                   horizontal_advection, stack_vector)
 from budget.spectral_primitives import isotropize, vector_cross_spectrum, dc_component  # noqa: E402
 
@@ -84,9 +91,11 @@ def _random_3d_fields(seed=3, n=40, nz=33, L=400e3, H=40e3, w_amp=0.05, m_max=4.
     return da(field()), da(field()), da(field(w_amp)), da(field(0.5)), dx
 
 
-def _shell_sum(da, dx):
-    """Sum of a 2-D spectrum over all wavenumbers (including k = 0)."""
-    return isotropize(da, dx, dx, cumulative=False, include_dc=True).sum("wavenumber")
+def _shell_sum(da, dx, corners=False):
+    """Sum of a 2-D spectrum over the shells, k = 0 included: inside the Nyquist circle, or
+    with ``corners`` over every mode of the grid (where Parseval's relation holds exactly)."""
+    return isotropize(da, dx, dx, cumulative=False, include_dc=True,
+                      nyquist=not corners).sum("wavenumber")
 
 
 def _interior(da):
@@ -102,11 +111,9 @@ def _rel(a, scale):
 # Spectral transfers
 # ------------------------------------------------------------------------------------------------
 def test_hke_transfer_conserves_and_closes():
-    # n = 80: the invariant form relies on the discrete identity (u.grad)u = grad K + zeta k x u,
-    # which holds only to second order (13% pointwise error at n = 40, 3% at n = 80).
     u, v, w, _, dx = _random_3d_fields(n=80)
     with _NoTaper():
-        div, vor = horizontal_divergence(u, v), relative_vorticity(u, v)
+        div = horizontal_divergence(u, v)
         wind = stack_vector(u, v)
         adv = stack_vector(horizontal_advection(u, u, v) + w * u.differentiate("z"),
                            horizontal_advection(v, u, v) + w * v.differentiate("z"))
@@ -116,8 +123,7 @@ def test_hke_transfer_conserves_and_closes():
         df = _interior(_shell_sum(vertical_gradient_flux(turbulent_hke_flux(u, v, w)), dx))
         dv = _interior(_shell_sum(divergence_hke(u, v, w, div), dx))
 
-        for name, t2d in [("flux", nonlinear_hke_transfer_flux(u, v, w, div)),
-                          ("invariant", nonlinear_hke_transfer_invariant(u, v, w, div, vor))]:
+        for name, t2d in [("flux", nonlinear_hke_transfer_flux(u, v, w, div))]:
             t = _interior(_shell_sum(t2d, dx))
             conservation = _rel(t, scale)
             closure = _rel(t + df + dv - exact, scale)
@@ -125,17 +131,6 @@ def test_hke_transfer_conserves_and_closes():
                   f"  (relative to the advective tendency)")
             assert conservation < 0.04, f"{name} form does not conserve HKE ({conservation:.3f})"
             assert closure < 0.03, f"{name} form does not close the HKE budget ({closure:.3f})"
-
-
-def test_flux_and_invariant_forms_agree():
-    u, v, w, _, dx = _random_3d_fields(seed=5, n=80)
-    with _NoTaper():
-        div, vor = horizontal_divergence(u, v), relative_vorticity(u, v)
-        a = _interior(isotropize(nonlinear_hke_transfer_flux(u, v, w, div), dx, dx))
-        b = _interior(isotropize(nonlinear_hke_transfer_invariant(u, v, w, div, vor), dx, dx))
-        diff = float(np.abs(a - b).max() / np.abs(a).max())
-        print(f"  max |flux - invariant| / max |flux| = {diff:.3f}")
-        assert diff < 0.1
 
 
 def test_vke_and_ape_transfers_conserve():
@@ -294,15 +289,16 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
     with open(tmp / "config.yaml", "w") as fh:
         yaml.safe_dump(config, fh)
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--transfer-form", "conservative",
-          "--periodic-axes", "x,y"])
+          "--periodic-axes", "x,y", "--horizontal-derivative", "compact6"])
     out = xr.open_dataset(tmp / "out.nc")
     for k in ("pi_nke", "pi_vke", "pi_ape"):
         pi = _interior(out[k].sortby("z"))
         err = float(np.abs(pi.isel(wavenumber=0)).max() / np.abs(pi).max())
         print(f"  CLI {k}: max_z |Pi(k_min)| / max|Pi| = {err:.1e}")
-        assert err < 1e-3, (k, err)     # float32 storage: theta' ~ 1 K on 250 K
+        assert err < 1e-10, (k, err)    # float64 arithmetic (precision default)
     expected = {"cumulative": 1, "nyquist_cutoff": 1, "include_k0": 0,
-                "transfer_form": "conservative", "periodic_axes": "x,y"}
+                "transfer_form": "conservative", "periodic_axes": "x,y",
+                "horizontal_derivative": "compact6", "precision": "float64"}
     assert all(out.attrs.get(k) == v for k, v in expected.items()), out.attrs
     # the binning flags reach the computation
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--periodic-axes", "x,y",
@@ -314,6 +310,36 @@ def test_compute_cli_conservative_periodic(tmp_path=None):
     assert out_k0.sizes["wavenumber"] > out.sizes["wavenumber"] + 1
     print(f"  CLI attributes {expected}; --no-nyquist-cutoff --include-k0: "
           f"{out_k0.sizes['wavenumber']} bins from k = 0 (default {out.sizes['wavenumber']})")
+
+
+def test_reader_precision(tmp_path=None):
+    """open_dataset promotes the fields to float64 by default (also those stored as float32),
+    and keeps float32 with compute.precision = float32."""
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+    from budget.io_utils import open_dataset
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    u, v, w, th, dx = _random_3d_fields(seed=5, n=16, w_amp=1.0)
+    zf = u.z.values
+    theta = 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th
+    pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "theta": theta, "pres": pres})
+    ds = ds.expand_dims(time=[0.0]).astype("float32")
+    for k, units in (("z", "m"), ("u", "m s-1"), ("v", "m s-1"), ("w", "m s-1"), ("theta", "K"),
+                     ("pres", "Pa")):
+        ds[k].attrs["units"] = units
+    ds.to_netcdf(tmp / "f32.nc")
+    variables = {"u": "u", "v": "v", "w": "w", "theta": "theta", "pressure": "pres"}
+    for precision, expected in ((None, "float64"), ("float64", "float64"), ("float32", "float32")):
+        cfg = SimpleNamespace(input=SimpleNamespace(path=str(tmp / "f32.nc"), engine=None,
+                                                    dims=["z", "y", "x"]),
+                              compute=SimpleNamespace(mode="spectral_budget", precision=precision),
+                              variables=variables)
+        out = open_dataset(cfg)
+        dtypes = {k: str(out[k].dtype) for k in ("u", "v", "w", "theta", "pressure")}
+        assert set(dtypes.values()) == {expected}, (precision, dtypes)
+    print("  reader: float32 input -> float64 by default, float32 on request")
 
 
 def test_example_configs_load():
@@ -499,6 +525,28 @@ def test_compute_budget_conservative_periodic_axes():
     assert periodic_dims(glob) == ["lon"]                                   # global longitude
 
 
+def test_transfer_form_invariant_is_rejected():
+    """transfer_form 'invariant' was removed; old configurations fail with a clear message."""
+    from types import SimpleNamespace
+    from budget.budget import compute_budget
+    u, v, w, th, dx = _random_3d_fields(seed=11, n=16, w_amp=1.0)
+    zf = u.z.values
+    pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "pressure": pres,
+                     "theta": 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th,
+                     "density": pres / (287.0 * 240.0)})
+    for form, message in (("invariant", "has been removed"), ("other", "expected conservative")):
+        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, transfer_form=form,
+                                                      rechunk_spatial=False))
+        try:
+            compute_budget(ds, cfg)
+        except ValueError as err:
+            assert message in str(err), err
+        else:
+            raise AssertionError(f"transfer_form {form!r} was accepted")
+    print("  transfer_form 'invariant' and unknown forms raise ValueError")
+
+
 # ------------------------------------------------------------------------------------------------
 # Lateral fluxes: interior transfer + lateral flux divergence
 # ------------------------------------------------------------------------------------------------
@@ -585,7 +633,8 @@ def test_default_detrend_keeps_the_split_exact():
             total = nonlinear_hke_transfer_flux(u, v, w, conservative=True)
             lf = lateral_hke_flux(u, v)
             scale = float(np.abs(isotropize(total - lf, dx, dx, cumulative=True)).max())
-            res[detrend] = float(np.abs(_shell_sum(total - lf, dx)).max()) / scale
+            # every mode: the ramp puts energy into the corners beyond the Nyquist circle
+            res[detrend] = float(np.abs(_shell_sum(total - lf, dx, corners=True)).max()) / scale
         print(f"  detrend {detrend:8s}: max_z |sum_k interior| / max|Pi_int| = {res[detrend]:.1e}")
     assert res["constant"] < 1e-12 and res["errico"] > 1e-3, res
 
@@ -623,6 +672,89 @@ def test_compute_budget_mean_flow_exchange():
                 assert size > 1e-2, (axes, mf, size)
 
 
+def test_reference_divergence_pseudo_incompressible():
+    """reference_divergence = "pseudo_incompressible" regroups the reference-profile terms with
+    chi = (rho theta)^-1 div(rho theta v) = chi_a + w dz ln theta_mean:
+      - the 2-D regrouping is the co-spectrum with chi (chi formed as the anelastic divergence of
+        the density rho theta_mean), to round-off;
+      - every sum is that of the anelastic grouping (div_X + strat_X, j_pres + div_pres), and the
+        other terms are identical;
+      - j_pres = F_p dz ln rho_mean, the factor of j_hke, so that dz F_p + J_p = rho^-1 dz(rho F_p);
+      - the outputs carry rho_mean, theta_mean and the attribute reference_divergence."""
+    from types import SimpleNamespace
+    from budget.budget import (compute_budget, pseudo_incompressible_regrouping, divergence_vke,
+                               divergence_ape, turbulent_vke_flux, turbulent_ape_flux,
+                               pressure_flux, pressure_divergence_work,
+                               nonconservative_adiabatic_pressure)
+    from budget.numeric_tools import domain_mean
+    from budget.thermodynamics import lorenz_parameter
+    u, v, w, th, dx = _random_3d_fields(seed=11, n=40, w_amp=1.0)
+    zf = u.z.values
+    theta = 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th
+    # pressure with horizontal perturbations, so that pi' and the pressure terms are non-zero
+    pres = (1e5 * np.exp(-zf / 7000.0))[:, None, None] * (1.0 + 2e-3 * v)
+    rho = pres / (287.0 * 240.0)
+
+    # 2-D: the regrouped terms are the co-spectra with chi
+    u, v, w, theta, rho = _periodic(10 * u, 10 * v, w, theta, rho)
+    theta_mean = domain_mean(theta)
+    theta_prime = theta - theta_mean
+    gamma = lorenz_parameter(theta_mean)
+    exner = 0.01 * th
+    div = horizontal_divergence(u, v)
+    terms = {"vf_hke": turbulent_hke_flux(u, v, w), "vf_vke": turbulent_vke_flux(w),
+             "vf_ape": turbulent_ape_flux(w, theta_prime, gamma),
+             "vf_pres": pressure_flux(theta_mean, w, exner)}
+    for key, r in (("", rho), ("_star", rho * theta_mean)):
+        terms["div_hke" + key] = divergence_hke(u, v, w, div, rho=r)
+        terms["div_vke" + key] = divergence_vke(u, v, w, div, rho=r)
+        terms["div_ape" + key] = divergence_ape(u, v, w, theta_prime, gamma, div, rho=r)
+        terms["div_pres" + key] = pressure_divergence_work(u, v, w, div, r, theta_mean, exner)
+    terms["j_pres"] = nonconservative_adiabatic_pressure(terms["vf_pres"], rho, theta_mean)
+    regrouped = pseudo_incompressible_regrouping(terms, theta_mean)
+    for k in ("div_hke", "div_vke", "div_ape", "div_pres"):
+        star = terms[k + "_star"]
+        err = float(np.abs(regrouped[k] - star).max() / np.abs(star).max())
+        print(f"  2-D {k}: regrouped vs co-spectrum with chi, max rel. difference {err:.1e}")
+        assert err < 1e-10, (k, err)
+
+    # compute_budget: same sums, J_p with dz ln rho_mean
+    ds = xr.Dataset({"u": u, "v": v, "w": w, "theta": theta, "pressure": pres, "density": rho})
+    out = {}
+    for ref in ("anelastic", "pseudo_incompressible"):
+        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                      transfer_form="conservative",
+                                                      periodic_axes=["x", "y"],
+                                                      rechunk_spatial=False,
+                                                      reference_divergence=ref))
+        out[ref] = compute_budget(ds, cfg).compute()
+    an, ps = out["anelastic"], out["pseudo_incompressible"]
+    assert an.attrs["reference_divergence"] == "anelastic"
+    assert ps.attrs["reference_divergence"] == "pseudo_incompressible"
+    assert "strat_hke" not in an and all(f"strat_{k}" in ps for k in ("hke", "vke", "ape"))
+    changed = {"div_hke", "div_vke", "div_ape", "div_pres", "j_pres",
+               "strat_hke", "strat_vke", "strat_ape"}
+    for name in an.data_vars:
+        if name not in changed:
+            assert np.array_equal(an[name].values, ps[name].values, equal_nan=True), name
+    sums = [(["div_hke"], ["div_hke", "strat_hke"]), (["div_vke"], ["div_vke", "strat_vke"]),
+            (["div_ape"], ["div_ape", "strat_ape"]), (["j_pres", "div_pres"], ["j_pres", "div_pres"])]
+    for a_terms, p_terms in sums:
+        a = sum(an[t] for t in a_terms)
+        p = sum(ps[t] for t in p_terms)
+        err = float(np.abs(a - p).max() / np.abs(a).max())
+        print(f"  {' + '.join(p_terms)} = anelastic {' + '.join(a_terms)}: max rel. diff. {err:.1e}")
+        assert err < 1e-12, (p_terms, err)
+    ddz_ln_rho = np.log(ps.rho_mean).differentiate("z", edge_order=2)
+    for j, vf in (("j_pres", "vf_pres"), ("j_hke", "vf_hke")):
+        err = float(np.abs(ps[j] - ps[vf] * ddz_ln_rho).max() / np.abs(ps[j]).max())
+        assert err < 1e-12, (j, err)
+    shift = float(np.abs(an.j_pres - ps.j_pres).max() / np.abs(an.j_pres).max())
+    print(f"  j_pres = vf_pres dz ln rho_mean (as j_hke); change from the anelastic J_p: {shift:.2f}")
+    assert shift > 1e-3
+    assert np.allclose(ps.theta_mean, domain_mean(theta)) and ps.rho_mean.attrs["units"] == "kg m-3"
+
+
 def test_compute_budget_lateral_flux_at_k0():
     """lf0_hke, lf0_vke, lf0_ape, lf0_pres are the lateral flux divergences at k = 0, which the
     isotropic spectra leave out. They vanish on periodic axes (skew-adjointness holds at k = 0 as
@@ -642,31 +774,39 @@ def test_compute_budget_lateral_flux_at_k0():
                      "pressure": pres, "density": pres / (287.0 * 240.0)})
     names = (("lf_hke", "lf0_hke"), ("lf_vke", "lf0_vke"), ("lf_ape", "lf0_ape"),
              ("lf_pres", "lf0_pres"))
-    out = {}
-    for axes in (["x", "y"], []):
-        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
-                                                      transfer_form="conservative",
-                                                      periodic_axes=axes, rechunk_spatial=False))
-        out[str(axes)] = compute_budget(ds, cfg).compute()
-    per, bnd = out["['x', 'y']"], out["[]"]
-    for lf, lf0 in names:
-        assert "wavenumber" not in bnd[lf0].dims
-        assert bnd[lf0].attrs["standard_name"] == _BUDGET_META[lf0][0]
-        scale = max(float(np.abs(bnd[lf]).max()), float(np.abs(bnd[lf0]).max()))
-        r_per = float(np.abs(per[lf0]).max()) / scale
-        size = float(np.abs(bnd[lf0]).max()) / scale
-        print(f"  {lf0}: max |periodic| = {r_per:.1e}, max |bounded| = {size:.2f} (of max|{lf}|, |{lf0}|)")
-        assert r_per < 1e-10, (lf0, r_per)
-        if lf0 == "lf0_hke":
-            assert size > 1e-2, (lf0, size)
-    direct = lateral_hke_flux(ds.u, ds.v)                   # bounded: coordinates not marked
-    scale = float(np.abs(bnd.lf_hke).max())
-    err0 = float(np.abs(bnd.lf0_hke - dc_component(direct)).max()) / scale
-    err_sum = float(np.abs(bnd.lf_hke.isel(wavenumber=0) + bnd.lf0_hke
-                           - _shell_sum(direct, dx)).max()) / scale
-    print(f"  bounded: |lf0_hke - L_h(0)| = {err0:.1e}, "
-          f"|lf_hke(k_min) + lf0_hke - sum_k L_h| = {err_sum:.1e} (of max|lf_hke|)")
-    assert err0 < 1e-12 and err_sum < 1e-12, (err0, err_sum)
+    from budget.numeric_tools import mark_horizontal_derivative
+    for scheme in ("fd2", "compact6"):
+        out = {}
+        for axes in (["x", "y"], []):
+            cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                          transfer_form="conservative",
+                                                          periodic_axes=axes, rechunk_spatial=False,
+                                                          horizontal_derivative=scheme))
+            out[str(axes)] = compute_budget(ds, cfg).compute()
+        per, bnd = out["['x', 'y']"], out["[]"]
+        for lf, lf0 in names:
+            assert "wavenumber" not in bnd[lf0].dims
+            assert bnd[lf0].attrs["standard_name"] == _BUDGET_META[lf0][0]
+            scale = max(float(np.abs(bnd[lf]).max()), float(np.abs(bnd[lf0]).max()))
+            r_per = float(np.abs(per[lf0]).max()) / scale
+            size = float(np.abs(bnd[lf0]).max()) / scale
+            print(f"  {scheme:8s} {lf0}: max |periodic| = {r_per:.1e}, max |bounded| = {size:.1e}"
+                  f" (of max|{lf}|, |{lf0}|)")
+            assert r_per < 1e-10, (scheme, lf0, r_per)
+            if lf0 == "lf0_hke":
+                # the fields are periodic in the data, so the net import through the edges is
+                # nearly zero: what lf0_hke shows is mostly the error of the end stencils, about
+                # 200 times smaller with compact6's sixth-order closures than with FD2's
+                assert size > (1e-2 if scheme == "fd2" else 1e-5), (scheme, lf0, size)
+        m = mark_horizontal_derivative(ds[["u", "v"]], scheme)   # bounded: periodicity not marked
+        direct = lateral_hke_flux(m.u, m.v)
+        scale = float(np.abs(bnd.lf_hke).max())
+        err0 = float(np.abs(bnd.lf0_hke - dc_component(direct)).max()) / scale
+        err_sum = float(np.abs(bnd.lf_hke.isel(wavenumber=0) + bnd.lf0_hke
+                               - _shell_sum(direct, dx)).max()) / scale
+        print(f"  {scheme:8s} bounded: |lf0_hke - L_h(0)| = {err0:.1e}, "
+              f"|lf_hke(k_min) + lf0_hke - sum_k L_h| = {err_sum:.1e} (of max|lf_hke|)")
+        assert err0 < 1e-12 and err_sum < 1e-12, (scheme, err0, err_sum)
 
 
 def test_example_plot_budget():
@@ -1010,26 +1150,30 @@ def test_compute_budget_lateral_split():
     pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
     ds = xr.Dataset({"u": 10 * u + 20.0, "v": 10 * v, "w": w, "theta": theta, "pressure": pres,
                      "density": pres / (287.0 * 240.0)})
+    from budget.numeric_tools import mark_horizontal_derivative
     lf_names = ("lf_hke", "lf_vke", "lf_ape", "lf_pres")
-    out = {}
-    for axes in (["x", "y"], []):
-        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
-                                                      transfer_form="conservative",
-                                                      periodic_axes=axes, rechunk_spatial=False))
+    for scheme in ("fd2", "compact6"):
+        out = {}
+        for axes in (["x", "y"], []):
+            cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                          transfer_form="conservative",
+                                                          periodic_axes=axes, rechunk_spatial=False,
+                                                          horizontal_derivative=scheme))
+            with _Spectral(False, None):
+                out[str(axes)] = compute_budget(ds, cfg).compute()
+        per, bnd = out["['x', 'y']"], out["[]"]
+        for k in lf_names:
+            assert per[k].attrs["standard_name"] == _BUDGET_META[k][0]
+            r = float(np.abs(per[k]).max() / np.abs(bnd[k]).max())
+            print(f"  {scheme:8s} {k}: max |periodic| / max |bounded| = {r:.1e}")
+            assert r < 1e-10, (scheme, k, r)
+        m = mark_horizontal_derivative(ds, scheme)                # bounded: periodicity not marked
         with _Spectral(False, None):
-            out[str(axes)] = compute_budget(ds, cfg).compute()
-    per, bnd = out["['x', 'y']"], out["[]"]
-    for k in lf_names:
-        assert per[k].attrs["standard_name"] == _BUDGET_META[k][0]
-        r = float(np.abs(per[k]).max() / np.abs(bnd[k]).max())
-        print(f"  {k}: max |periodic| / max |bounded| = {r:.1e}")
-        assert r < 1e-10, (k, r)
-    with _Spectral(False, None):
-        full = iso(nonlinear_hke_transfer_flux(ds.u, ds.v, ds.w, conservative=True), dx, dx,
-                   cumulative=True)
-    err = float(np.abs(bnd.pi_nke + bnd.lf_hke - full).max() / np.abs(full).max())
-    print(f"  bounded: max |pi_nke + lf_hke - full transfer| / max |full| = {err:.1e}")
-    assert err < 1e-12
+            full = iso(nonlinear_hke_transfer_flux(m.u, m.v, m.w, conservative=True), dx, dx,
+                       cumulative=True)
+        err = float(np.abs(bnd.pi_nke + bnd.lf_hke - full).max() / np.abs(full).max())
+        print(f"  {scheme:8s} bounded: max |pi_nke + lf_hke - full transfer| / max |full| = {err:.1e}")
+        assert err < 1e-12, (scheme, err)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -2038,6 +2182,39 @@ def test_correction_geographic_grid():
     assert ratio > 1e-3
 
 
+def test_perturbation_frame_area_mean_on_geographic_grid():
+    """On a lon-lat grid the perturbation frame removes the area (cos(lat)-weighted) mean of the
+    wind, the mean the spectra keep at k = 0: perturbation=True equals the ground-frame transfer
+    of the wind minus that mean, and differs from the wind minus the plain mean."""
+    from budget.numeric_tools import domain_mean
+    lon = xr.DataArray(np.arange(0.0, 16.0, 0.25), dims="lon", name="lon",
+                       attrs={"units": "degrees_east", "standard_name": "longitude"})
+    lat = xr.DataArray(np.arange(20.0, 50.0, 0.25), dims="lat", name="lat",
+                       attrs={"units": "degrees_north", "standard_name": "latitude"})
+    rng = np.random.default_rng(29)
+    shape = (3, lat.size, lon.size)
+    LON, LAT = np.meshgrid(np.deg2rad(lon.values), np.deg2rad(lat.values))
+    wave = lambda: sum(rng.normal() * np.cos(kx * LON * 20 + ky * LAT * 20 + rng.uniform(0, 6))
+                       for kx, ky in rng.integers(1, 4, (6, 2)))
+    co = {"z": [0.0, 1.0, 2.0], "lat": lat, "lon": lon}
+    da = lambda a: xr.DataArray(np.broadcast_to(a, shape).astype(np.float64),
+                                dims=("z", "lat", "lon"), coords=co)
+    # a mean wind that varies with latitude: the weighted and plain means differ
+    ds = xr.Dataset({"u": da(5 + 0.2 * np.rad2deg(LAT) + wave()), "v": da(wave())})
+    kw = dict(scales=np.array([80e3, 150e3]), allow_rechunk=False, divergence_correction=True)
+    pert = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw)
+    weighted = ds.assign(u=ds.u - domain_mean(ds.u), v=ds.v - domain_mean(ds.v))
+    plain = ds.assign(u=ds.u - ds.u.mean(("lat", "lon")), v=ds.v - ds.v.mean(("lat", "lon")))
+    ref_w = inter_scale_kinetic_energy_transfer(weighted, **kw)
+    ref_p = inter_scale_kinetic_energy_transfer(plain, **kw)
+    key = "energy_transfer_generalized"
+    scale = float(np.abs(ref_w[key]).max())
+    err_w = float(np.abs(pert[key] - ref_w[key]).max()) / scale
+    err_p = float(np.abs(pert[key] - ref_p[key]).max()) / scale
+    print(f"  lon-lat perturbation frame: vs weighted mean {err_w:.1e}, vs plain mean {err_p:.1e}")
+    assert err_w < 1e-12 and err_p > 1e-6, (err_w, err_p)
+
+
 def test_correction_independent_of_chunking():
     """Blocks of one plane (chunked in time and z, with and without automatic rechunking) give
     bitwise the same D_ell and D*_ell as one block."""
@@ -2106,11 +2283,11 @@ def test_compute_cli_generalized_transfer(tmp_path=None):
     with open(tmp / "config.yaml", "w") as fh:
         yaml.safe_dump(config, fh)
     main(["compute", str(tmp / "config.yaml"), "--no-client", "--vertical-advection",
-          "--perturbation", "--increment-components", "u,v"])
+          "--perturbation", "--increment-components", "u,v", "--horizontal-derivative", "compact6"])
     out = xr.open_dataset(tmp / "out.nc")
 
     kw = dict(scales=np.array(scales), divergence_correction=True, vertical_advection=True,
-              increment_components=("u", "v"), allow_rechunk=False)
+              increment_components=("u", "v"), allow_rechunk=False, horizontal_derivative="compact6")
     full = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw).sel(z=levels)
     selected = inter_scale_kinetic_energy_transfer(ds.sel(z=levels), perturbation=True, **kw)
     ground = inter_scale_kinetic_energy_transfer(ds, **kw).sel(z=levels)
@@ -2504,8 +2681,158 @@ def test_cartesian_grid_is_not_global():
     assert infer_boundary_conditions(lon)[0] == "periodic"
 
 
+
+
+def test_generalized_transfer_production_derivative_convergence():
+    """Fixed physical field/filter: production FD2 correspondence converges at order two.
+
+    This deliberately uses production derivatives rather than supplied analytic ones.
+    It does not assert a finite-grid equality between the two diagnostics.
+    """
+    from budget.numeric_tools import mark_periodic
+    errors = []
+    for n in (32, 64, 128):
+        L, ell = 64000.0, 8000.0
+        x = np.arange(n) * L / n
+        X, _ = np.meshgrid(x, x)
+        phase = 4 * np.pi * X / L
+        u = 4 + 1.3 * np.cos(phase) + 0.8 * np.cos(2 * phase + 0.9)
+        ds = _as_dataset(u, np.zeros_like(u), x)
+        ds["w"] = xr.zeros_like(ds.u)
+        mark_periodic(ds, ["x", "y"])
+        result = inter_scale_kinetic_energy_transfer(
+            ds, scales=np.array([ell]),
+            x_coord_boundary="periodic", y_coord_boundary="periodic",
+            allow_rechunk=False, divergence_correction=True)
+        assert ell in result.scale.values
+        physical = float(result.energy_transfer_generalized.sel(scale=ell).isel(z=1).mean())
+        response = _lattice_filter_response(n, L / n, ell)
+        weights = 1 - np.fft.fftshift(response, axes=0)[:, :n // 2 + 1]
+        transfer = nonlinear_hke_transfer_flux(ds.u, ds.v, ds.w, conservative=True).isel(z=1)
+        spectral = float((transfer * weights).sum())
+        errors.append(abs((physical - spectral) / spectral))
+    # Broad order bounds check convergence, not memorized decimal output.
+    ratios = np.asarray(errors[:-1]) / np.asarray(errors[1:])
+    assert np.all((ratios > 3.5) & (ratios < 4.6)), (errors, ratios)
+    assert 0 < errors[-1] < 0.012, errors
+
+
+
+def test_filter_scales_preserved_and_support_validated():
+    from budget.grid_utils import scale_increments
+    x = xr.DataArray(np.arange(256) * 250., dims="x")
+    y = xr.DataArray(np.arange(256) * 250., dims="y")
+    inc = scale_increments(x, y, scales=[8000.])
+    assert np.array_equal(inc.scale.values, [8000.]), inc.scale.values
+    radius = inc.distance_grid.values
+    used = inc["mask"].any("r").values
+    assert np.all(used[(radius > 0) & (radius < 16000.)])
+    for kwargs in ({"scales": [8000., 20000.]}, {"scales": [8000.], "max_r": 15000.},
+                   {"scales": [100.]}, {"scales": [np.nan]},
+                   {"scales": [8000.], "min_valid_shifts": 5},
+                   {"scales": [8000.], "resolution_factor": 0.5}):
+        try:
+            scale_increments(x, y, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Unsupported request silently accepted: {kwargs}")
+    automatic = scale_increments(x, y)
+    assert np.all(2 * automatic.scale.values <= automatic.attrs["filter_support_radius"])
+
+
+def test_compact6_accuracy_boundaries_and_chunks():
+    from budget.numeric_tools import _compact6_numpy, _coordinate_derivative, mark_horizontal_derivative
+    for periodic in (False, True):
+        errors = []
+        for n in (33, 65):
+            x = np.linspace(0, 1, n, endpoint=not periodic)
+            exact = 2*np.pi*np.cos(2*np.pi*x)
+            got = _compact6_numpy(np.sin(2*np.pi*x), x[1]-x[0], periodic)
+            errors.append(np.max(np.abs(got-exact)))
+        assert errors[0]/errors[1] > 40, (periodic, errors)
+    x = np.linspace(-1, 1, 21)
+    assert np.max(np.abs(_compact6_numpy(x**6, x[1]-x[0], False)-6*x**5)) < 1e-10
+    rng = np.random.default_rng(42)
+    for n in (31, 32):
+        f, g = rng.normal(size=(2, n))
+        df, dg = _compact6_numpy(np.stack([f, g]), .1, True)
+        assert abs(f@dg+df@g) < 1e-11
+        theta = 2*np.pi*3*np.arange(n)/n
+        symbol = ((14/9)*np.sin(2*np.pi*3/n)+(1/18)*np.sin(4*np.pi*3/n))/(.1*(1+(2/3)*np.cos(2*np.pi*3/n)))
+        assert np.allclose(_compact6_numpy(np.sin(theta), .1, True),symbol*np.cos(theta),atol=1e-12)
+    x = np.arange(32)*.1
+    ds = _as_dataset(np.sin(x)[None,:]*np.ones((32,1)),np.zeros((32,32)),x)
+    original = ds.x.attrs.copy()
+    ds6 = mark_horizontal_derivative(ds,"compact6")
+    assert ds.x.attrs == original
+    eager = _coordinate_derivative(ds6.u,"x")
+    lazy = _coordinate_derivative(ds6.u.chunk({'x':5,'y':7}),"x")
+    assert lazy.chunksizes['x'] == ds6.u.chunk({'x':5}).chunksizes['x']
+    assert np.allclose(eager,lazy.compute(),atol=1e-12)
+    for bad in (ds.isel(x=slice(0,6)),ds.assign_coords(x=x+np.linspace(0,.1,32)**2)):
+        try: mark_horizontal_derivative(bad,"compact6")
+        except ValueError: pass
+        else: raise AssertionError('compact6 accepted unsupported grid')
+
+
+def test_compact6_conservation_and_transfer_accuracy():
+    from budget.numeric_tools import mark_horizontal_derivative, mark_periodic
+    for periodic in (False, True):
+        fields = _lateral_case(periodic=periodic)
+        u,v,w,th,exner,dx = fields
+        ds = mark_horizontal_derivative(xr.Dataset(dict(u=u,v=v,w=w,th=th,exner=exner)),"compact6")
+        with _Spectral(False,None):
+            total,lateral = _lateral_terms(ds.u,ds.v,ds.w,ds.th,ds.exner,True)
+        for name in ('HKE','VKE','APE'):
+            interior = total[name]-lateral[name]
+            residual = np.abs(interior.sum(('kx','ky'))).max()
+            assert float(residual) < 1e-11*float(np.abs(interior).sum(('kx','ky')).max()), (periodic,name)
+    n,L,ell=64,64000.,8000.
+    x=np.arange(n)*L/n
+    phase=4*np.pi*np.meshgrid(x,x)[0]/L
+    ds=_as_dataset(4+1.3*np.cos(phase)+.8*np.cos(2*phase+.9),np.zeros((n,n)),x)
+    ds['w']=xr.zeros_like(ds.u)
+    ds=mark_periodic(ds,['x','y'])
+    response=_lattice_filter_response(n,L/n,ell)
+    weights=1-np.fft.fftshift(response,axes=0)[:,:n//2+1]
+    errors=[]
+    for scheme in ('fd2','compact6'):
+        field=mark_horizontal_derivative(ds,scheme)
+        spectral=float((nonlinear_hke_transfer_flux(field.u,field.v,field.w,conservative=True)*weights).isel(z=1).sum())
+        out=inter_scale_kinetic_energy_transfer(ds,scales=[ell],horizontal_derivative=scheme,
+                x_coord_boundary='periodic',y_coord_boundary='periodic',allow_rechunk=False,divergence_correction=True)
+        physical=float(out.energy_transfer_generalized.isel(z=1,scale=0).mean())
+        errors.append(abs((physical-spectral)/spectral))
+        assert out.attrs['horizontal_derivative']==scheme
+    assert errors[1]<2e-5 and errors[1]<errors[0]/1000,errors
+    print('  FD2 / compact6 transfer discrepancies:',errors)
+
+
+def test_compact6_budget_configuration():
+    from types import SimpleNamespace
+    from budget.budget import compute_budget
+    from budget.config import ComputeConfig
+    # Exercise the full spectral path and ignore stale input derivatives.
+    u,v,w,th,dx=_random_3d_fields(n=16,nz=9)
+    theta=250*np.exp(.02**2*u.z/9.81)+th
+    pres=xr.ones_like(u)*(1e5*np.exp(-u.z/7000))
+    ds=xr.Dataset(dict(u=u,v=v,w=w,theta=theta,pressure=pres,
+                       divergence=xr.ones_like(u)*999,vorticity=xr.ones_like(u)*999))
+    cfg=SimpleNamespace(compute=ComputeConfig(horizontal_derivative='compact6',periodic_axes=['x','y'],
+                           dx=dx,dy=dx,nyquist_cutoff=False,include_k0=True))
+    out=compute_budget(ds,cfg).compute()
+    ref=compute_budget(ds.drop_vars(['divergence','vorticity']),cfg).compute()
+    assert out.attrs['horizontal_derivative']=='compact6'
+    for key in ('pi_nke','pi_vke','pi_ape','rke','dke'):
+        assert np.allclose(out[key],ref[key]),key
+    for key in ('pi_nke','pi_vke','pi_ape'):
+        assert float(np.abs(out[key].isel(wavenumber=0)).max()) < 1e-10*float(np.abs(out[key]).max()),key
+    assert 'derivative_scheme' not in ds.x.attrs
+
+
 if __name__ == "__main__":
-    tests = [test_hke_transfer_conserves_and_closes, test_flux_and_invariant_forms_agree,
+    tests = [test_hke_transfer_conserves_and_closes, test_transfer_form_invariant_is_rejected,
              test_vke_and_ape_transfers_conserve, test_dell_matches_lattice_sum,
              test_dell_zero_for_steady_euler_flow, test_dell_positive_across_shocks,
              test_lattice_bins_partition_shifts, test_lattice_kernel_normalization,
@@ -2542,6 +2869,7 @@ if __name__ == "__main__":
              test_default_detrend_keeps_the_split_exact,
              test_compute_budget_mean_flow_exchange,
              test_compute_budget_lateral_flux_at_k0,
+             test_reference_divergence_pseudo_incompressible,
              test_lateral_pressure_flux_reference,
              test_example_plot_budget,
              test_parseval_on_lonlat_grids,
@@ -2559,7 +2887,12 @@ if __name__ == "__main__":
              test_spatial_dims_from_units_and_axes,
              test_errico_detrend,
              test_periodicity_detected_from_the_seam,
-             test_scale_transfer_detects_periodic_axes]
+             test_scale_transfer_detects_periodic_axes,
+             test_generalized_transfer_production_derivative_convergence,
+             test_filter_scales_preserved_and_support_validated,
+             test_compact6_accuracy_boundaries_and_chunks,
+             test_compact6_conservation_and_transfer_accuracy,
+             test_compact6_budget_configuration]
     failed = 0
     for t in tests:
         print(f"{t.__name__}")

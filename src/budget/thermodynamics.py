@@ -189,7 +189,7 @@ def hydrostatic_exner_function(
 
         ∂Π/∂z = -g / (c_p · θ)
 
-    integrated from the surface upward with the boundary condition Π(z=0) = pi_sfc.
+    integrated upward with Π(z_min) = pi_sfc at the lowest supplied height.
 
     Parameters
     ----------
@@ -239,3 +239,44 @@ def hydrostatic_exner_function(
     pi = (pi_sfc + cum_integral).sel({vertical_dim: original_order})
 
     return pi.rename(name)
+
+
+def reference_time_derivative(profile: xr.DataArray):
+    """Differentiate a reference profile per second; return (term, availability).
+
+    Missing time information gives None, never an assumed zero. Three or more
+    samples use second-order nonuniform differences, including at endpoints;
+    two samples use a secant. Only the small profile's time axis is rechunked.
+    """
+    if "time" not in profile.coords or profile.sizes.get("time", 0) < 2:
+        return None, "unavailable: at least two time samples required"
+    coord = profile.time
+    values = coord.values
+    if np.issubdtype(values.dtype, np.datetime64):
+        seconds = (values - values[0]) / np.timedelta64(1, "s")
+    elif np.issubdtype(values.dtype, np.number):
+        unit = str(coord.attrs.get("units", coord.encoding.get("units", ""))).lower().split(" since ")[0].strip()
+        factors = {"s": 1., "sec": 1., "second": 1., "seconds": 1.,
+                   "min": 60., "minute": 60., "minutes": 60.,
+                   "h": 3600., "hour": 3600., "hours": 3600.,
+                   "d": 86400., "day": 86400., "days": 86400.,
+                   "ms": .001, "milliseconds": .001}
+        if unit not in factors:
+            return None, "unavailable: numeric time requires recognized physical units"
+        seconds = (values.astype(float) - float(values[0])) * factors[unit]
+    else:
+        try:
+            seconds = np.array([(t - values[0]).total_seconds() for t in values])
+        except (AttributeError, TypeError):
+            return None, "unavailable: unsupported time coordinate"
+    seconds = np.asarray(seconds, dtype=float)
+    if not np.all(np.isfinite(seconds)) or not np.all(np.diff(seconds) > 0):
+        raise ValueError("Reference tendency requires finite, strictly increasing times")
+    edge_order = 2 if len(seconds) >= 3 else 1
+    work = profile.assign_coords(time=seconds)
+    if profile.chunks is not None:
+        work = work.chunk({"time": -1})
+    result = work.differentiate("time", edge_order=edge_order).assign_coords(time=coord)
+    if profile.chunks is not None:
+        result = result.chunk({"time": profile.chunksizes["time"]})
+    return result, ("second-order time differences" if edge_order == 2 else "two-sample secant")
