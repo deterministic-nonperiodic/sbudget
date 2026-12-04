@@ -5,6 +5,7 @@ import xarray as xr
 
 from .cf_coords import get_spatial_dims, infer_grid_resolution, _is_geographic, _coord_is_degrees
 from .constants import cp, Omega, epsilon, g
+from .face_spectra import check_face_grid, face_flux_spectra
 from .memory_manager import ensure_optimal_chunking
 from .numeric_tools import domain_mean, stack_vector, rotate_vector
 from .numeric_tools import horizontal_advection, horizontal_gradient, skew_symmetric_advection
@@ -909,6 +910,9 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
     for d, (ratio, status) in report.items():
         print(f"[budget] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     ds = mark_periodic(ds.copy(), periodic)
+    face_spectra = bool(getattr(cfg.compute, "face_spectra", False))
+    if face_spectra:
+        check_face_grid(ds["u"])
     derivative_scheme = getattr(cfg.compute, "horizontal_derivative", None) or "compact6"
     ds = mark_horizontal_derivative(ds, derivative_scheme)
 
@@ -1246,4 +1250,18 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                     'long_name': 'horizontal wavenumber',
                                     'axis': 'X', 'units': 'rad / m'})
 
-    return fluxes.transpose(..., "wavenumber")
+    fluxes = fluxes.transpose(..., "wavenumber")
+
+    # Spectra of the fluxes through the faces of bounded axes, by wavenumber along each face:
+    # summed over all of them, the net face flux, which lf_* summed over all wavenumbers
+    # (k = 0 once) approaches as the grid is refined (docs/lateral_fluxes.md, Sect. 7)
+    if face_spectra:
+        faces = face_flux_spectra(u, v, w, theta_prime, gamma, exner_prime, theta_mean,
+                                  cumulative=cumulative)
+        if faces.data_vars:
+            fluxes = xr.merge([fluxes, faces], combine_attrs="override")
+        else:
+            print("[budget] face_spectra: no bounded horizontal axis, nothing added")
+    fluxes.attrs["face_spectra"] = int(face_spectra)
+
+    return fluxes

@@ -73,7 +73,10 @@ decreases with $k$, the term is a source at those scales. Energy spectra (`hke`,
 * **Vertical transport** moves energy between levels; the pressure flux is the energy flux of
   gravity waves. Plot each flux divergence together with its reference-profile term (`vfd_* + j_*`).
 * **Lateral transport** is the import through the side boundaries of a bounded domain (zero on
-  periodic axes); `lf0_*` holds its $k = 0$ part.
+  periodic axes); `lf0_*` holds its $k = 0$ part. With `--face-spectra`, `lf_face_*_x`
+  (`face_x`, `ky_face`) and `lf_face_*_y` (`face_y`, `kx_face`) resolve the flux through each
+  face (first and last sample of a bounded axis) by wavenumber along the face, positive for
+  imports; summed over the face wavenumbers they are the sampled face fluxes.
 * **Small terms** (compressibility, pressure work by $\theta'$, the APE reference) close the
   budget exactly.
 * Diabatic and dissipative terms are not computed: with the tendency from consecutive outputs,
@@ -95,8 +98,10 @@ Checks on your own output:
 1. `pi_*` at the lowest wavenumber plus `mf_*` is close to zero (a few percent at most on very
    anisotropic grids; round-off with `--no-nyquist-cutoff`).
 2. On periodic axes, `lf_*` and `lf0_*` are zero.
-3. `lf_*` at the lowest wavenumber plus `lf0_*` is the flux through the side boundaries (for the
-   pressure flux only at $k > 0$: its $k = 0$ value depends on the reference of $\pi'$).
+3. `lf_*` at the lowest wavenumber plus `lf0_*` (every mode with `--no-nyquist-cutoff`) is the
+   lateral flux of the discrete operator. It approaches the flux through the end samples at first
+   order in the grid spacing; `lf_face_*` summed over faces and wavenumbers gives that flux
+   directly. For the pressure flux the $k = 0$ value depends on the reference of $\pi'$.
 
 The settings that change how the output is read are stored as global attributes.
 
@@ -126,6 +131,7 @@ The main options, as command-line flags (YAML keys under `compute:` use undersco
 | `--spectra-extension` | `taper` | treatment of bounded axes in the energy spectra only |
 | `--cumulative` / `--no-cumulative` | cumulative | cumulative or per-shell terms |
 | `--include-k0` | off | add a $k = 0$ bin to every term |
+| `--face-spectra` | off | add the face fluxes of bounded axes by wavenumber along the face (`lf_face_*`; Cartesian grids) |
 | `--precision` | `float64` | floating-point type of the computation |
 | `--scheduler` | automatic | `threads` (workstation) or `distributed` (HPC; default under SLURM) |
 
@@ -140,7 +146,7 @@ The derivations, numerical choices and tests are in `docs/`:
   grids, conservative transfers and periodic axes, the APE reference, horizontal derivatives,
   rotational and divergent energy;
 * [lateral_fluxes.md](docs/lateral_fluxes.md): the split into interior transfer and lateral flux
-  on bounded domains, and how to read it;
+  on bounded domains, how to read it, and the face spectra;
 * [reference_divergence.md](docs/reference_divergence.md): anelastic and pseudo-incompressible
   grouping of the vertical terms;
 * [scale_transfer.md](docs/scale_transfer.md): the Duchon–Robert transfer, its exact evaluation by

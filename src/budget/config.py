@@ -59,6 +59,9 @@ class ComputeConfig:
     # round-off) or "float32" (half the memory; closure to ~1e-8)
     precision: str = "float64"
     rechunk_spatial: bool = False  # ensure (y,x) are single chunks before FFTs
+    # spectral_budget: spectra of the fluxes through the faces of bounded axes (lf_face_*),
+    # by wavenumber along each face; Cartesian uniform grids only
+    face_spectra: bool = False
     # Dask scheduler: "threads", "distributed", or None = automatic ("distributed" under SLURM,
     # "threads" otherwise). See README "Choosing a scheduler" for the measurements behind this.
     scheduler: str | None = None
@@ -170,6 +173,7 @@ def apply_overrides(cfg, args):
     _set_nested(cfg, ["compute", "transfer_form"], _get(args, "transfer_form"))
 
     _set_nested(cfg, ["compute", "horizontal_derivative"], _get(args, "horizontal_derivative"))
+    _set_nested(cfg, ["compute", "face_spectra"], _get(args, "face_spectra"))
 
     pa = _get(args, "periodic_axes")
     if pa:
