@@ -457,6 +457,11 @@ def main(argv: list[str] | None = None) -> None:
                    "Force single spatial chunks for FFTs (recommended).",
                    "Skip spatial rechunking (faster, less stable for FFT).")
 
+    _add_bool_pair(p_compute, "face-spectra", "face_spectra",
+                   "spectral_budget: add the spectra of the fluxes through the faces of bounded "
+                   "axes (lf_face_*), by wavenumber along each face (Cartesian grids).",
+                   "No face spectra (default).")
+
     p_compute.add_argument("--horizontal-derivative", choices=["fd2", "compact6"],
                            help="Horizontal derivatives: compact sixth order (compact6, default; uniform axes "
                                 "with at least 7 points) or second order (fd2).")
