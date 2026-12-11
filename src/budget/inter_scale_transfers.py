@@ -464,12 +464,12 @@ def _resolve_increments_data(increments_ds: xr.Dataset | Future) -> Dict[
 
         # Lattice quadrature: each shift contributes its cell area (area-weighted SUM over the
         # shifts of the bin, not an average), see lattice_kernel_weights.
-        weights = r_slice.shift_area.data[mask].astype(np.float32)
+        weights = r_slice.shift_area.data[mask].astype(np.float64)
 
         increments_data[r_value] = {
             "nx_values": r_slice.nx.data[nx_idx].astype(int),
             "ny_values": r_slice.ny.data[ny_idx].astype(int),
-            "angles": r_slice.angle_grid.data[mask].astype(np.float32),
+            "angles": r_slice.angle_grid.data[mask].astype(np.float64),
             "weights": weights,
         }
 
@@ -531,13 +531,14 @@ def _block_space_scale_integral(
     Returns
     -------
     xr.DataArray
-        Integrated field with dimension 'scale' and same spatial dims as the block (float32).
+        Integrated field with dimension 'scale' and same spatial dims as the block, in the
+        floating type of the input wind.
 
     Workflow inside each block (streaming, memory independent of the number of r-bins):
         for each r-bin with any non-zero weight:
             S_r = Σ_{shifts in bin} (δu·r̂)|δu|² ΔA           (block-sized array)
             D[scale, ...] += W[scale, r] · S_r                 (accumulate, float64)
-        return D as float32 (scale, ...)
+        return D in the floating type of the input wind (scale, ...)
     Peak memory per block ≈ (n_scales × 8 + a few × 4) bytes per grid point.
     """
 
@@ -593,7 +594,7 @@ def _block_space_scale_integral(
     coords = {"scale": scale_coords}
     coords.update({str(d): template.coords[d] for d in template.dims if d in template.coords})
 
-    out = xr.DataArray(accumulator.astype(np.float32), dims=("scale",) + tuple(work_dims),
+    out = xr.DataArray(accumulator.astype(template.dtype), dims=("scale",) + tuple(work_dims),
                        coords=coords)
     return out.transpose("scale", *template.dims)
 
@@ -919,7 +920,8 @@ def _block_transfer_correction(
     Returns
     -------
     xr.DataArray
-        Correction with dimension 'scale' and same spatial dims as the block (float32).
+        Correction with dimension 'scale' and same spatial dims as the block, in the floating
+        type of the input wind.
     """
     increments_data = _block_increments(increments)
     if "lattice" not in increments_data:
@@ -936,7 +938,7 @@ def _block_transfer_correction(
     coords = {"scale": scales}
     coords.update({str(d): template.coords[d] for d in template.dims if d in template.coords})
 
-    out = xr.DataArray(accumulator.astype(np.float32), dims=("scale",) + tuple(work_dims),
+    out = xr.DataArray(accumulator.astype(template.dtype), dims=("scale",) + tuple(work_dims),
                        coords=coords)
     return out.transpose("scale", *template.dims)
 
@@ -963,8 +965,9 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
     names = [v for v in ("u", "v", "w") if v in field_chunk]
     lead = [d for d in field_chunk["u"].dims if d not in (y_dim, x_dim)]
     work_dims = tuple(lead) + (y_dim, x_dim)
+    ftype = field_chunk["u"].dtype.type                  # the floating type of the input wind
     base = {v: np.ascontiguousarray(field_chunk[v].transpose(*work_dims).values,
-                                    dtype=np.float32) for v in names}
+                                    dtype=ftype) for v in names}
     shape = base["u"].shape
     ny, nx = shape[-2], shape[-1]
 
@@ -982,8 +985,8 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
     padded = {v: pad(base[v]) for v in names}
 
     # Preallocated work buffers
-    du, dv, sq, proj, tmp = (np.empty(shape, dtype=np.float32) for _ in range(5))
-    bin_sum = np.empty(shape, dtype=np.float32)
+    du, dv, sq, proj, tmp = (np.empty(shape, dtype=ftype) for _ in range(5))
+    bin_sum = np.empty(shape, dtype=ftype)
     accumulator = np.zeros((n_scales,) + shape, dtype=np.float64)
     expand = (slice(None),) + (None,) * len(shape)
 
@@ -1006,11 +1009,11 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
                 sq += tmp
 
             # (δu·r̂) |δu|² ΔA,  r̂ = (cos φ, sin φ)
-            np.multiply(du, np.float32(np.cos(phi)), out=proj)
-            np.multiply(dv, np.float32(np.sin(phi)), out=tmp)
+            np.multiply(du, ftype(np.cos(phi)), out=proj)
+            np.multiply(dv, ftype(np.sin(phi)), out=tmp)
             proj += tmp
             proj *= sq
-            proj *= np.float32(weight)
+            proj *= ftype(weight)
             bin_sum += proj
 
         accumulator += w_col[expand] * bin_sum
@@ -1325,9 +1328,12 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     correction_fields = _correction_inputs(wind, velocity_vars, divergence_correction,
                                            vertical_advection, kwargs) if generalized else {}
 
-    # Ensure velocity components are float32 for memory efficiency
-    wind = wind[velocity_vars].astype({v: "float32" for v in velocity_vars})
-    wind = wind.assign({k: da.transpose(*wind["u"].dims).astype("float32")
+    # All fields in one floating type, the precision of the input wind: float64 from the reader
+    # by default, so that D_ell and its correction close to double-precision round-off;
+    # float32 input (compute.precision = "float32") halves the memory
+    dtype = np.result_type(*(wind[v].dtype for v in velocity_vars), np.float32)
+    wind = wind[velocity_vars].astype({v: dtype for v in velocity_vars})
+    wind = wind.assign({k: da.transpose(*wind["u"].dims).astype(dtype)
                         for k, da in correction_fields.items()})
 
     # Check if the dataset has the required variables
@@ -1389,19 +1395,19 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         n_threads = max(n_workers, get_current_worker_count(verbose=False, total=True))
         tasks_per_worker = max(1, n_threads // max(1, n_workers))
 
-        # Working set per grid point of one block, relative to the float32 input fields:
-        #   float64 accumulator + float32 result copy over all scales (12 B per scale), and
-        #   FFT path: per padded point ~320 B (11 half-spectra, 12 stacked inverse transforms,
-        #   padded fields and products, all float64); plus 12 B per scale per grid point
-        #   (float64 accumulator + float32 output). The shift path needs less.
+        # Working set per grid point of one block, relative to the input fields (itemsize B per
+        #   value): float64 accumulator + result copy over all scales (8 + itemsize B per
+        #   scale), and FFT path: per padded point ~320 B (11 half-spectra, 12 stacked inverse
+        #   transforms, padded fields and products, all float64). The shift path needs less.
+        itemsize = np.dtype(dtype).itemsize
         n_vars = len(velocity_vars)
         shifted = increments["mask"].any("r")
         max_ny = int(np.abs(increments["ny"].where(shifted.any("nx"))).max())
         max_nx = int(np.abs(increments["nx"].where(shifted.any("ny"))).max())
         pad_factor = ((wind.sizes[y_name] + 2 * max_ny) * (wind.sizes[x_name] + 2 * max_nx)
                       / (wind.sizes[y_name] * wind.sizes[x_name]))
-        working_bytes = 12 * length_scale.size + 320 * pad_factor
-        expansion = int(np.ceil(working_bytes / (4 * n_vars)))
+        working_bytes = (8 + itemsize) * length_scale.size + 320 * pad_factor
+        expansion = int(np.ceil(working_bytes / (itemsize * n_vars)))
 
         wind = ensure_optimal_chunking(wind,
                                        spatial_dims=(y_name, x_name), vertical_dim="z",

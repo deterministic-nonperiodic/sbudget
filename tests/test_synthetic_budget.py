@@ -2097,6 +2097,37 @@ def test_generalized_transfer_closed_form_boussinesq_wave():
             assert exact > 0                                 # mean wind loses energy to the wave
 
 
+def test_scale_transfer_follows_input_precision():
+    """D_ell and its correction keep the floating type of the input wind. With float64 input the
+    damped wave of the closed-form test closes to double-precision round-off: <D*_ell> equals
+    the closed form, and <D_ell> and the perturbation-frame <D*_ell>, zero in the continuum,
+    vanish; float32 input closes to single-precision round-off only.
+    """
+    damping = 0.2 * abs(np.array([2.0, 1.0]) @ np.array([20.0, 5.0])) * 2 * np.pi / 64e3
+    fields, x, d, kv, unit = _boussinesq_wave(damping)
+    f = _planes(fields, x)
+    ell = 6.0 * d
+    exact = unit * (1 - _lattice_filter_at(*kv, d, ell))
+    errors = {}
+    for dtype in ("float64", "float32"):
+        ds = xr.Dataset({k: f[k] for k in ("u", "v", "w")}).astype(dtype)
+        kw = dict(scales=np.array([ell]), x_coord_boundary="periodic",
+                  y_coord_boundary="periodic", allow_rechunk=False,
+                  increment_components=("u", "v"), divergence_correction=True,
+                  vertical_advection=True, divergence=f["div"].astype(dtype),
+                  dzu=f["dzu"].astype(dtype), dzv=f["dzv"].astype(dtype))
+        ground = inter_scale_kinetic_energy_transfer(ds, **kw).isel(z=1, scale=0)
+        pert = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw).isel(z=1, scale=0)
+        for name in ("energy_transfer", "energy_transfer_generalized"):
+            assert ground[name].dtype == np.dtype(dtype), (name, ground[name].dtype)
+        errors[dtype] = (abs(float(ground["energy_transfer_generalized"].mean()) / exact - 1),
+                         abs(float(ground["energy_transfer"].mean()) / exact),
+                         abs(float(pert["energy_transfer_generalized"].mean()) / exact))
+        print(f"  {dtype}: <D*> - closed form {errors[dtype][0]:.1e}, <D> {errors[dtype][1]:.1e}, "
+              f"perturbation <D*> {errors[dtype][2]:.1e} (relative to the closed form)")
+    assert max(errors["float64"]) < 1e-12, errors["float64"]
+    assert max(errors["float32"]) < 1e-4, errors["float32"]
+
 def test_correction_divergence_source():
     """The correction uses the divergence the spectral budget uses: an explicit `divergence`,
     else the dataset's divergence when it also holds the vorticity, else centred differences."""
@@ -2848,6 +2879,7 @@ if __name__ == "__main__":
              test_perturbation_frame,
              test_generalized_transfer_closed_form_triad,
              test_generalized_transfer_closed_form_boussinesq_wave,
+             test_scale_transfer_follows_input_precision,
              test_correction_divergence_source, test_correction_error_paths,
              test_correction_geographic_grid,
              test_correction_independent_of_chunking,
