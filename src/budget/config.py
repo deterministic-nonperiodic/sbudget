@@ -38,6 +38,8 @@ class ComputeConfig:
     # flux-form spectral transfer (see inter_scale_transfers.transfer_correction)
     divergence_correction: bool = False  # subtract the dilatational exchange C_ell
     vertical_advection: bool = False  # add the vertical exchange V_ell (needs w)
+    # form of V_ell: "symmetric" (pair-symmetric, zero for horizontally uniform w) or "pointwise"
+    vertical_exchange: str = "symmetric"
     perturbation: bool = False  # remove the level-mean horizontal wind first
     increment_components: list[str] | None = None  # None = ["u", "v"] (HKE); w adds VKE
     cumulative: bool = True  # Aggregate scale transfers cumulatively up to each scale
@@ -190,6 +192,8 @@ def apply_overrides(cfg, args):
     va = _get(args, "vertical_advection")
     if va is not None:
         _set_nested(cfg, ["compute", "vertical_advection"], bool(va))
+
+    _set_nested(cfg, ["compute", "vertical_exchange"], _get(args, "vertical_exchange"))
 
     ic = _get(args, "increment_components")
     if ic:

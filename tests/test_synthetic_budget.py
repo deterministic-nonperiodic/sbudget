@@ -1935,6 +1935,85 @@ def test_generalized_transfer_with_w_equals_hke_plus_vke():
         assert err_no_vw > 10 * err and abs(spec_h / spec - 1) > 10 * err   # discriminates
 
 
+def test_symmetric_vertical_exchange():
+    """Pair-symmetric vertical exchange V_ell and the local vertical balance it closes.
+
+    With A_v = w dz u + 1/2 u dz w (the vertical part of the skew-symmetric advection) and bar
+    the lattice filter,
+        -1/2 [ubar.A_v + u.bar(A_v)] = -dz Q - V,   Q = 1/4 [w u.ubar + u.bar(w u)],
+    pointwise, with V = 1/4 sum_s G(s) dw [u.dz u(x+s) - u(x+s).dz u] the default
+    (vertical_exchange="symmetric"). Checks: the identity, the pair-sum form, the horizontal mean
+    equal to that of the pointwise form 1/2 w (ubar.dz u - u.dz ubar), and V = 0 for a
+    horizontally uniform w, where the pointwise form is not zero. Derivatives are exact.
+    """
+    f, x, d, ddx, ddy = _spectral_3d_case()
+    u, v, w, dzu, dzv, dzw = (f[k] for k in ("u", "v", "w", "dzu", "dzv", "dzw"))
+    da = lambda g: xr.DataArray(np.repeat(g[None], 3, 0), dims=("z", "y", "x"),
+                                coords={"z": [-1.0, 0.0, 1.0], "y": x, "x": x})
+    ell = 6 * d
+    m = int(np.ceil(2 * ell / d))
+    sx, sy = np.meshgrid(np.arange(-m, m + 1), np.arange(-m, m + 1))
+    g = _mollifier(np.hypot(sx, sy) * d, ell)
+    g = g / g.sum()
+    shifts = [(g[i, j], sy[i, j], sx[i, j]) for i, j in zip(*np.nonzero(g))]
+    shift = lambda a, s_y, s_x: np.roll(a, (-s_y, -s_x), (0, 1))          # a(x + s)
+    bar = lambda a: sum(gw * shift(a, s_y, s_x) for gw, s_y, s_x in shifts)
+
+    def exchange(w_field, form):
+        ds = xr.Dataset({"u": da(u), "v": da(v), "w": da(w_field)})
+        out = inter_scale_kinetic_energy_transfer(
+            ds, scales=np.array([ell]), x_coord_boundary="periodic", y_coord_boundary="periodic",
+            allow_rechunk=False, increment_components=("u", "v"), vertical_advection=True,
+            vertical_exchange=form, dzu=da(dzu), dzv=da(dzv)).isel(z=1, scale=0)
+        diff = out["energy_transfer_generalized"] - out["energy_transfer"]
+        return diff.transpose("y", "x").values.astype(float)
+
+    v_sym, v_point = exchange(w, "symmetric"), exchange(w, "pointwise")
+    scale = np.abs(v_sym).max()
+
+    # local vertical balance with the pair-averaged vertical flux
+    comps = ((u, dzu), (v, dzv))
+    a_v = [w * c_z + 0.5 * c * dzw for c, c_z in comps]
+    tendency = -0.5 * sum(bar(c) * a + c * bar(a) for (c, _), a in zip(comps, a_v))
+    dz_q = 0.25 * sum(dzw * c * bar(c) + w * (c_z * bar(c) + c * bar(c_z)) + c_z * bar(w * c)
+                      + c * bar(dzw * c + w * c_z) for c, c_z in comps)
+    res_balance = np.abs(tendency + dz_q + v_sym).max() / scale
+
+    # pair-sum form
+    pair = sum(gw * 0.25 * (shift(w, s_y, s_x) - w)
+               * sum(c * shift(c_z, s_y, s_x) - shift(c, s_y, s_x) * c_z for c, c_z in comps)
+               for gw, s_y, s_x in shifts)
+    res_pair = np.abs(v_sym - pair).max() / scale
+    res_mean = abs(v_sym.mean() - v_point.mean()) / np.abs(v_point).mean()
+
+    # horizontally uniform w: translation only
+    w0 = np.full_like(w, 0.4)
+    v_sym0, v_point0 = exchange(w0, "symmetric"), exchange(w0, "pointwise")
+    ratio0 = np.abs(v_sym0).max() / np.abs(v_point0).max()
+    print(f"  balance {res_balance:.1e}, pair sum {res_pair:.1e}, mean vs pointwise "
+          f"{res_mean:.1e}; uniform w: max|V| / max|V_pointwise| = {ratio0:.1e}")
+    assert res_balance < 1e-10, res_balance
+    assert res_pair < 1e-10, res_pair
+    assert res_mean < 1e-10, res_mean
+    assert np.abs(v_sym - v_point).max() > 0.1 * scale                  # the forms differ locally
+    assert ratio0 < 1e-12 and np.abs(v_point0).max() > 0.1 * scale, ratio0
+
+
+def test_vertical_exchange_form_is_validated():
+    """An unknown vertical_exchange form is rejected."""
+    f, x, d, ddx, ddy = _spectral_3d_case(n=16)
+    da = lambda g: xr.DataArray(np.repeat(g[None], 3, 0), dims=("z", "y", "x"),
+                                coords={"z": [-1.0, 0.0, 1.0], "y": x, "x": x})
+    ds = xr.Dataset({k: da(f[k]) for k in ("u", "v", "w")})
+    try:
+        inter_scale_kinetic_energy_transfer(ds, scales=np.array([3 * d]), allow_rechunk=False,
+                                            vertical_advection=True, vertical_exchange="other",
+                                            dzu=da(f["dzu"]), dzv=da(f["dzv"]))
+    except ValueError:
+        return
+    raise AssertionError("vertical_exchange='other' was accepted")
+
+
 def test_perturbation_frame():
     """perturbation=True: transfer of the perturbation about the level-mean wind.
 
@@ -2096,6 +2175,37 @@ def test_generalized_transfer_closed_form_boussinesq_wave():
         if r:
             assert exact > 0                                 # mean wind loses energy to the wave
 
+
+def test_scale_transfer_follows_input_precision():
+    """D_ell and its correction keep the floating type of the input wind. With float64 input the
+    damped wave of the closed-form test closes to double-precision round-off: <D*_ell> equals
+    the closed form, and <D_ell> and the perturbation-frame <D*_ell>, zero in the continuum,
+    vanish; float32 input closes to single-precision round-off only.
+    """
+    damping = 0.2 * abs(np.array([2.0, 1.0]) @ np.array([20.0, 5.0])) * 2 * np.pi / 64e3
+    fields, x, d, kv, unit = _boussinesq_wave(damping)
+    f = _planes(fields, x)
+    ell = 6.0 * d
+    exact = unit * (1 - _lattice_filter_at(*kv, d, ell))
+    errors = {}
+    for dtype in ("float64", "float32"):
+        ds = xr.Dataset({k: f[k] for k in ("u", "v", "w")}).astype(dtype)
+        kw = dict(scales=np.array([ell]), x_coord_boundary="periodic",
+                  y_coord_boundary="periodic", allow_rechunk=False,
+                  increment_components=("u", "v"), divergence_correction=True,
+                  vertical_advection=True, divergence=f["div"].astype(dtype),
+                  dzu=f["dzu"].astype(dtype), dzv=f["dzv"].astype(dtype))
+        ground = inter_scale_kinetic_energy_transfer(ds, **kw).isel(z=1, scale=0)
+        pert = inter_scale_kinetic_energy_transfer(ds, perturbation=True, **kw).isel(z=1, scale=0)
+        for name in ("energy_transfer", "energy_transfer_generalized"):
+            assert ground[name].dtype == np.dtype(dtype), (name, ground[name].dtype)
+        errors[dtype] = (abs(float(ground["energy_transfer_generalized"].mean()) / exact - 1),
+                         abs(float(ground["energy_transfer"].mean()) / exact),
+                         abs(float(pert["energy_transfer_generalized"].mean()) / exact))
+        print(f"  {dtype}: <D*> - closed form {errors[dtype][0]:.1e}, <D> {errors[dtype][1]:.1e}, "
+              f"perturbation <D*> {errors[dtype][2]:.1e} (relative to the closed form)")
+    assert max(errors["float64"]) < 1e-12, errors["float64"]
+    assert max(errors["float32"]) < 1e-4, errors["float32"]
 
 def test_correction_divergence_source():
     """The correction uses the divergence the spectral budget uses: an explicit `divergence`,
@@ -2848,6 +2958,7 @@ if __name__ == "__main__":
              test_perturbation_frame,
              test_generalized_transfer_closed_form_triad,
              test_generalized_transfer_closed_form_boussinesq_wave,
+             test_scale_transfer_follows_input_precision,
              test_correction_divergence_source, test_correction_error_paths,
              test_correction_geographic_grid,
              test_correction_independent_of_chunking,
@@ -2892,7 +3003,9 @@ if __name__ == "__main__":
              test_filter_scales_preserved_and_support_validated,
              test_compact6_accuracy_boundaries_and_chunks,
              test_compact6_conservation_and_transfer_accuracy,
-             test_compact6_budget_configuration]
+             test_compact6_budget_configuration,
+             test_symmetric_vertical_exchange,
+             test_vertical_exchange_form_is_validated]
     failed = 0
     for t in tests:
         print(f"{t.__name__}")

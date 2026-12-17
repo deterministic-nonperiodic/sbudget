@@ -464,12 +464,12 @@ def _resolve_increments_data(increments_ds: xr.Dataset | Future) -> Dict[
 
         # Lattice quadrature: each shift contributes its cell area (area-weighted SUM over the
         # shifts of the bin, not an average), see lattice_kernel_weights.
-        weights = r_slice.shift_area.data[mask].astype(np.float32)
+        weights = r_slice.shift_area.data[mask].astype(np.float64)
 
         increments_data[r_value] = {
             "nx_values": r_slice.nx.data[nx_idx].astype(int),
             "ny_values": r_slice.ny.data[ny_idx].astype(int),
-            "angles": r_slice.angle_grid.data[mask].astype(np.float32),
+            "angles": r_slice.angle_grid.data[mask].astype(np.float64),
             "weights": weights,
         }
 
@@ -531,13 +531,14 @@ def _block_space_scale_integral(
     Returns
     -------
     xr.DataArray
-        Integrated field with dimension 'scale' and same spatial dims as the block (float32).
+        Integrated field with dimension 'scale' and same spatial dims as the block, in the
+        floating type of the input wind.
 
     Workflow inside each block (streaming, memory independent of the number of r-bins):
         for each r-bin with any non-zero weight:
             S_r = Σ_{shifts in bin} (δu·r̂)|δu|² ΔA           (block-sized array)
             D[scale, ...] += W[scale, r] · S_r                 (accumulate, float64)
-        return D as float32 (scale, ...)
+        return D in the floating type of the input wind (scale, ...)
     Peak memory per block ≈ (n_scales × 8 + a few × 4) bytes per grid point.
     """
 
@@ -593,7 +594,7 @@ def _block_space_scale_integral(
     coords = {"scale": scale_coords}
     coords.update({str(d): template.coords[d] for d in template.dims if d in template.coords})
 
-    out = xr.DataArray(accumulator.astype(np.float32), dims=("scale",) + tuple(work_dims),
+    out = xr.DataArray(accumulator.astype(template.dtype), dims=("scale",) + tuple(work_dims),
                        coords=coords)
     return out.transpose("scale", *template.dims)
 
@@ -823,22 +824,34 @@ def _dilatational_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
     return 0.25 * c
 
 
-def _vertical_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
-                       names: list) -> np.ndarray:
-    """
-    Vertical exchange on one plane, with u over the components `names`:
+VERTICAL_EXCHANGE_FORMS = ("symmetric", "pointwise")
 
-        V_ℓ = ½ w (ū·∂z u - u·∂z ū)
+
+def _vertical_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
+                       names: list, form: str = "symmetric") -> np.ndarray:
+    """
+    Vertical exchange on one plane, with u over the components `names` (see
+    transfer_correction):
+
+        symmetric:  V_ℓ = ¼ [w (ū·∂z u - u·∂z ū) + u·(w ∂z u)‾ - ∂z u·(w u)‾]
+        pointwise:  V_ℓ = ½ w (ū·∂z u - u·∂z ū)
 
     b holds the unfiltered fields (components, "w_adv" and "dz<component>"), bar the filtered
-    ones under the same keys.
+    ones under the same keys and, for the symmetric form, "w*<component>" and
+    "w*dz<component>".
     """
-    return 0.5 * b["w_adv"] * sum(bar[v] * b[f"dz{v}"] - b[v] * bar[f"dz{v}"] for v in names)
+    w = b["w_adv"]
+    shear = sum(bar[v] * b[f"dz{v}"] - b[v] * bar[f"dz{v}"] for v in names)
+    if form == "pointwise":
+        return 0.5 * w * shear
+    pairs = sum(b[v] * bar[f"w*dz{v}"] - b[f"dz{v}"] * bar[f"w*{v}"] for v in names)
+    return 0.25 * (w * shear + pairs)
 
 
 def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.ndarray, p: float,
                           components: list, divergence: bool, vertical: bool,
-                          x_dim: str, y_dim: str, x_mode: str, y_mode: str):
+                          x_dim: str, y_dim: str, x_mode: str, y_mode: str,
+                          vertical_form: str = "symmetric"):
     """
     Lattice evaluation of the transfer correction X_ℓ = V_ℓ - C_ℓ by FFT filtering.
 
@@ -846,8 +859,8 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
     G is the lattice filter of D_ℓ (_filter_spectrum: same shifts and normalization). Each plane is
     padded with the boundary extension of D_ℓ (_Padding) and transformed once; every
     scale then needs one stacked inverse FFT. Unlike in _dell_fft_block the plane mean is kept:
-    C_ℓ and V_ℓ depend on it. Cost per plane and scale: up to 2 n + 4 inverse FFTs of the padded
-    plane (n = number of components).
+    C_ℓ and V_ℓ depend on it. Cost per plane and scale: up to 4 n + 4 inverse FFTs of the padded
+    plane (n = number of components; 2 n + 4 with the pointwise V_ℓ).
 
     Returns (accumulator (scale, ..., y, x) float64, work dims).
     """
@@ -871,6 +884,9 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
             filtered["|u|^2"] = sum(a[v] ** 2 for v in names)
         if vertical:
             filtered.update({k: a[k] for k in shear})
+            if vertical_form == "symmetric":
+                filtered.update({f"w*{v}": a["w_adv"] * a[v] for v in names})
+                filtered.update({f"w*dz{v}": a["w_adv"] * a[f"dz{v}"] for v in names})
         spectra = np.stack([_rfft2(f) for f in filtered.values()])
         keys = list(filtered)
         del a, filtered
@@ -882,7 +898,7 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
             if divergence:
                 accumulator[(n,) + idx] -= _dilatational_exchange(b, bar, names)
             if vertical:
-                accumulator[(n,) + idx] += _vertical_exchange(b, bar, names)
+                accumulator[(n,) + idx] += _vertical_exchange(b, bar, names, vertical_form)
 
     return accumulator, work_dims
 
@@ -896,7 +912,8 @@ def _block_transfer_correction(
         components: list,
         divergence: bool,
         vertical: bool,
-        kernel_params: Dict | None = None
+        kernel_params: Dict | None = None,
+        vertical_form: str = "symmetric"
 ) -> xr.DataArray:
     """
     Transfer correction X_ℓ = V_ℓ - C_ℓ per Dask block (see transfer_correction).
@@ -916,10 +933,15 @@ def _block_transfer_correction(
         Velocity components of the increments in D_ℓ.
     divergence, vertical : bool
         Include the dilatational exchange C_ℓ and the vertical exchange V_ℓ.
+    kernel_params : dict, optional
+        Mollifier parameters ({"p": shape parameter}).
+    vertical_form : str
+        Form of V_ℓ, "symmetric" or "pointwise" (see transfer_correction).
     Returns
     -------
     xr.DataArray
-        Correction with dimension 'scale' and same spatial dims as the block (float32).
+        Correction with dimension 'scale' and same spatial dims as the block, in the floating
+        type of the input wind.
     """
     increments_data = _block_increments(increments)
     if "lattice" not in increments_data:
@@ -930,13 +952,13 @@ def _block_transfer_correction(
 
     accumulator, work_dims = _correction_fft_block(field_chunk, increments_data["lattice"],
                                                    scales, p, components, divergence, vertical,
-                                                   x_dim, y_dim, x_mode, y_mode)
+                                                   x_dim, y_dim, x_mode, y_mode, vertical_form)
 
     template = field_chunk["u"]
     coords = {"scale": scales}
     coords.update({str(d): template.coords[d] for d in template.dims if d in template.coords})
 
-    out = xr.DataArray(accumulator.astype(np.float32), dims=("scale",) + tuple(work_dims),
+    out = xr.DataArray(accumulator.astype(template.dtype), dims=("scale",) + tuple(work_dims),
                        coords=coords)
     return out.transpose("scale", *template.dims)
 
@@ -963,8 +985,9 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
     names = [v for v in ("u", "v", "w") if v in field_chunk]
     lead = [d for d in field_chunk["u"].dims if d not in (y_dim, x_dim)]
     work_dims = tuple(lead) + (y_dim, x_dim)
+    ftype = field_chunk["u"].dtype.type                  # the floating type of the input wind
     base = {v: np.ascontiguousarray(field_chunk[v].transpose(*work_dims).values,
-                                    dtype=np.float32) for v in names}
+                                    dtype=ftype) for v in names}
     shape = base["u"].shape
     ny, nx = shape[-2], shape[-1]
 
@@ -982,8 +1005,8 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
     padded = {v: pad(base[v]) for v in names}
 
     # Preallocated work buffers
-    du, dv, sq, proj, tmp = (np.empty(shape, dtype=np.float32) for _ in range(5))
-    bin_sum = np.empty(shape, dtype=np.float32)
+    du, dv, sq, proj, tmp = (np.empty(shape, dtype=ftype) for _ in range(5))
+    bin_sum = np.empty(shape, dtype=ftype)
     accumulator = np.zeros((n_scales,) + shape, dtype=np.float64)
     expand = (slice(None),) + (None,) * len(shape)
 
@@ -1006,11 +1029,11 @@ def _stream_bins_padded(field_chunk: xr.Dataset, increments_data: Dict, used: li
                 sq += tmp
 
             # (δu·r̂) |δu|² ΔA,  r̂ = (cos φ, sin φ)
-            np.multiply(du, np.float32(np.cos(phi)), out=proj)
-            np.multiply(dv, np.float32(np.sin(phi)), out=tmp)
+            np.multiply(du, ftype(np.cos(phi)), out=proj)
+            np.multiply(dv, ftype(np.sin(phi)), out=tmp)
             proj += tmp
             proj *= sq
-            proj *= np.float32(weight)
+            proj *= ftype(weight)
             bin_sum += proj
 
         accumulator += w_col[expand] * bin_sum
@@ -1115,6 +1138,7 @@ def transfer_correction(
         vertical: bool = False,
         name: str = "transfer_correction",
         p: float = 1,
+        vertical_form: str = "symmetric",
         verbose: bool = False
 ) -> xr.DataArray:
     """
@@ -1143,10 +1167,22 @@ def transfer_correction(
     The corrections are
 
         C_ℓ = ¼ δ (u·ū) + ¼ u·(δu)‾ - ¼ |u|² δ̄ - ¼ δ (|u|²)‾     (dilatational exchange)
-        V_ℓ = ½ w (ū·∂z u - u·∂z ū)                             (vertical exchange)
+        V_ℓ = ¼ ∫ d²r G_ℓ(r) δw [u·∂z u⁺ - u⁺·∂z u]             (vertical exchange)
+            = ¼ [w (ū·∂z u - u·∂z ū) + u·(w ∂z u)‾ - ∂z u·(w u)‾],
 
-    C_ℓ follows from the exact local identity -½ [ū·N_h + u·N̄_h] = -∇·J_ℓ - (D_ℓ - C_ℓ), J_ℓ the
-    Duchon-Robert spatial flux; V_ℓ is the part of ū·N_v that is not a vertical flux divergence.
+    with u⁺ = u(x + r) and δw = w(x + r) - w(x). C_ℓ follows from the exact local identity
+    -½ [ū·N_h + u·N̄_h] = -∇·J_ℓ - (D_ℓ - C_ℓ), J_ℓ the Duchon-Robert spatial flux, and V_ℓ from
+
+        -½ [ū·N_v + u·N̄_v] = -∂z Q_ℓ - V_ℓ,     Q_ℓ = ¼ [w u·ū + u·(w u)‾],
+
+    whose vertical flux Q_ℓ carries w averaged over each pair of points x, x + r. Written as
+    integrals over such pairs, D_ℓ, C_ℓ and V_ℓ take the same value at both points of every
+    pair, so the local balance -∇·J_ℓ - ∂z Q_ℓ - D*_ℓ separates exchange between scales from
+    transport between points. V_ℓ vanishes where w is horizontally uniform, which translates
+    the field vertically without changing its horizontal scales. vertical_form="pointwise" gives
+    instead V_ℓ = ½ w (ū·∂z u - u·∂z ū), the remainder of ū·N_v after ∂z(½ w u·ū): it has the
+    same horizontal mean on a periodic domain, but its local values include a horizontal
+    redistribution between points, which is nonzero even for uniform w.
     C_ℓ vanishes for δ = 0 and V_ℓ for w = 0; both vanish as ℓ → 0. Unlike D_ℓ, they depend on a
     uniform background velocity, as T(k) does. With components ("u", "v"), D*_ℓ is the
     counterpart of the HKE transfer Π_h; with ("u", "v", "w"), of the HKE plus VKE transfers
@@ -1176,6 +1212,8 @@ def transfer_correction(
         Name for the resulting variable.
     p : float
         Shape parameter of the mollifier (as for D_ℓ).
+    vertical_form : str
+        Form of the vertical exchange: "symmetric" (default) or "pointwise".
     verbose : bool, optional
         If True, print progress and summary info.
 
@@ -1186,6 +1224,9 @@ def transfer_correction(
     """
     if not (divergence or vertical):
         raise ValueError("transfer_correction: request at least one of divergence, vertical.")
+    if vertical_form not in VERTICAL_EXCHANGE_FORMS:
+        raise ValueError(f"vertical_form must be one of {VERTICAL_EXCHANGE_FORMS}; "
+                         f"got {vertical_form!r}.")
 
     if verbose:
         print(f"[scale-integral] Building parallel graph for '{name}' ...")
@@ -1199,7 +1240,7 @@ def transfer_correction(
             scales=length_scale.values,
             components=list(components),
             divergence=divergence, vertical=vertical,
-            kernel_params={"p": p},
+            kernel_params={"p": p}, vertical_form=vertical_form,
         ),
         # Build template: final output is (scale, ...)
         template=field["u"].expand_dims(scale=length_scale).rename(name),
@@ -1263,7 +1304,8 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         Additional keyword arguments passed to scale_increments and scale_transfer functions.
         For the generalized transfer D*_ℓ (see transfer_correction): divergence_correction,
         vertical_advection, perturbation (bool), increment_components (default: u, v),
-        and optionally the fields divergence and dzu, dzv (dzw).
+        vertical_exchange ("symmetric", default, or "pointwise"), and optionally the fields
+        divergence and dzu, dzv (dzw).
     Returns
     -------
     xr.Dataset
@@ -1311,6 +1353,10 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     # Optional correction D*_ℓ = D_ℓ - C_ℓ + V_ℓ (see transfer_correction)
     divergence_correction = bool(kwargs.get("divergence_correction", False))
     vertical_advection = bool(kwargs.get("vertical_advection", False))
+    vertical_form = kwargs.get("vertical_exchange", None) or "symmetric"
+    if vertical_form not in VERTICAL_EXCHANGE_FORMS:
+        raise ValueError(f"vertical_exchange must be one of {VERTICAL_EXCHANGE_FORMS}; "
+                         f"got {vertical_form!r}.")
     generalized = divergence_correction or vertical_advection
 
     # Perturbation frame: remove the level-mean horizontal wind (D_ℓ is unchanged; C_ℓ, V_ℓ and
@@ -1325,9 +1371,12 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     correction_fields = _correction_inputs(wind, velocity_vars, divergence_correction,
                                            vertical_advection, kwargs) if generalized else {}
 
-    # Ensure velocity components are float32 for memory efficiency
-    wind = wind[velocity_vars].astype({v: "float32" for v in velocity_vars})
-    wind = wind.assign({k: da.transpose(*wind["u"].dims).astype("float32")
+    # All fields in one floating type, the precision of the input wind: float64 from the reader
+    # by default, so that D_ell and its correction close to double-precision round-off;
+    # float32 input (compute.precision = "float32") halves the memory
+    dtype = np.result_type(*(wind[v].dtype for v in velocity_vars), np.float32)
+    wind = wind[velocity_vars].astype({v: dtype for v in velocity_vars})
+    wind = wind.assign({k: da.transpose(*wind["u"].dims).astype(dtype)
                         for k, da in correction_fields.items()})
 
     # Check if the dataset has the required variables
@@ -1389,19 +1438,19 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         n_threads = max(n_workers, get_current_worker_count(verbose=False, total=True))
         tasks_per_worker = max(1, n_threads // max(1, n_workers))
 
-        # Working set per grid point of one block, relative to the float32 input fields:
-        #   float64 accumulator + float32 result copy over all scales (12 B per scale), and
-        #   FFT path: per padded point ~320 B (11 half-spectra, 12 stacked inverse transforms,
-        #   padded fields and products, all float64); plus 12 B per scale per grid point
-        #   (float64 accumulator + float32 output). The shift path needs less.
+        # Working set per grid point of one block, relative to the input fields (itemsize B per
+        #   value): float64 accumulator + result copy over all scales (8 + itemsize B per
+        #   scale), and FFT path: per padded point ~320 B (11 half-spectra, 12 stacked inverse
+        #   transforms, padded fields and products, all float64). The shift path needs less.
+        itemsize = np.dtype(dtype).itemsize
         n_vars = len(velocity_vars)
         shifted = increments["mask"].any("r")
         max_ny = int(np.abs(increments["ny"].where(shifted.any("nx"))).max())
         max_nx = int(np.abs(increments["nx"].where(shifted.any("ny"))).max())
         pad_factor = ((wind.sizes[y_name] + 2 * max_ny) * (wind.sizes[x_name] + 2 * max_nx)
                       / (wind.sizes[y_name] * wind.sizes[x_name]))
-        working_bytes = 12 * length_scale.size + 320 * pad_factor
-        expansion = int(np.ceil(working_bytes / (4 * n_vars)))
+        working_bytes = (8 + itemsize) * length_scale.size + 320 * pad_factor
+        expansion = int(np.ceil(working_bytes / (itemsize * n_vars)))
 
         wind = ensure_optimal_chunking(wind,
                                        spatial_dims=(y_name, x_name), vertical_dim="z",
@@ -1494,11 +1543,12 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
             divergence=divergence_correction,
             vertical=vertical_advection,
             p=kwargs.get("p", 1),
+            vertical_form=vertical_form,
             verbose=verbose
         ).assign_coords(**coord_dict)
 
         terms = (["- C_ell (dilatational exchange)"] if divergence_correction else []) \
-                + (["+ V_ell (vertical exchange)"] if vertical_advection else [])
+                + ([f"+ V_ell (vertical exchange, {vertical_form})"] if vertical_advection else [])
         generalized_rate = energy_transfer_rate["energy_transfer"] + correction
         generalized_rate.attrs.update({
             'units': "W / kg",
