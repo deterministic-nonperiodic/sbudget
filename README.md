@@ -107,8 +107,10 @@ per unit mass, with the coordinate `scale` and the equivalent wavelength
 $\lambda_{eq} \approx 5.58\,\ell$ (the half-power point of the filter) for comparison with spectral
 fluxes. With `--divergence-correction --vertical-advection`, `energy_transfer_generalized` adds the
 exchanges by horizontal divergence and vertical advection; its domain mean on a periodic domain
-equals the spectral transfer seen through the same filter. `--perturbation` removes the
-level-mean wind first, and `--increment-components u,v,w` adds the transfer of VKE.
+equals the spectral transfer seen through the same filter. The vertical exchange takes the same
+value at both points of every filter pair by default; `--vertical-exchange pointwise` selects the
+earlier pointwise form, which has the same domain mean but different local values. `--perturbation`
+removes the level-mean wind first, and `--increment-components u,v,w` adds the transfer of VKE.
 
 ## Options
 
