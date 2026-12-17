@@ -31,6 +31,9 @@ class ComputeConfig:
     # test, see budget.resolve_periodic_axes), or a list ("x", "y"; [] = none); a global
     # longitude always is
     periodic_axes: list[str] | str | None = None
+    # points of a periodic axis that make up one period: "auto" (the last point is dropped if the
+    # seam test finds that it repeats the first), "drop" (the last point closes the period) or "keep"
+    end_point: str = "auto"
     # horizontal derivatives: "compact6" (default; uniform horizontal axes with >= 7 points) or "fd2"
     horizontal_derivative: str = "compact6"
     shape_parameter: float = 1.0  # Shape parameter p for the mollifier filter
@@ -176,6 +179,8 @@ def apply_overrides(cfg, args):
     pa = _get(args, "periodic_axes")
     if pa:
         _set_nested(cfg, ["compute", "periodic_axes"], [str(a) for a in pa])
+
+    _set_nested(cfg, ["compute", "end_point"], _get(args, "end_point"))
 
     sp = _get(args, "shape_parameter")
     if sp is not None:

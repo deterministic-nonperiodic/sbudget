@@ -9,7 +9,7 @@ from dask.distributed import get_client
 
 from .cf_coords import get_spatial_dims
 from .constants import earth_radius, epsilon
-from .grid_utils import resolve_periodic_axes, scale_increments
+from .grid_utils import reduce_to_period, resolve_periodic_axes, scale_increments
 from .memory_manager import CacheManager, ensure_optimal_chunking, get_current_worker_count
 from .numeric_tools import horizontal_divergence, mark_periodic, vertical_derivative, mark_horizontal_derivative
 from .numeric_tools import domain_mean
@@ -1305,7 +1305,8 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         For the generalized transfer D*_ℓ (see transfer_correction): divergence_correction,
         vertical_advection, perturbation (bool), increment_components (default: u, v),
         vertical_exchange ("symmetric", default, or "pointwise"), and optionally the fields
-        divergence and dzu, dzv (dzw).
+        divergence and dzu, dzv (dzw). Periodic axes: periodic_axes and end_point as in
+        grid_utils.resolve_periodic_axes, unless x_coord_boundary / y_coord_boundary are given.
     Returns
     -------
     xr.Dataset
@@ -1323,20 +1324,28 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
                          f"subset of the velocity components present {present}.")
 
     # Periodic axes (detected from the data unless given, as in the spectral budget): wrapped
-    # increments and derivatives there, repeated end points dropped; explicit x_coord_boundary /
-    # y_coord_boundary keywords take precedence
+    # increments and derivatives there, each periodic axis reduced to one period (end_point);
+    # explicit x_coord_boundary / y_coord_boundary keywords take precedence over periodic_axes;
+    # with them the data are used as given unless end_point is given
     y_d, x_d = get_spatial_dims(wind)
     kwargs = dict(kwargs)
     if not {"x_coord_boundary", "y_coord_boundary"} & set(kwargs):
-        wind, periodic, report = resolve_periodic_axes(wind, kwargs.get("periodic_axes"))
+        end_point = kwargs.get("end_point") or "auto"
+        wind, periodic, report = resolve_periodic_axes(wind, kwargs.get("periodic_axes"),
+                                                       end_point)
         kwargs["x_coord_boundary"] = "periodic" if x_d in periodic else "reflect"
         kwargs["y_coord_boundary"] = "periodic" if y_d in periodic else "reflect"
-        if kwargs.get("verbose", False):
-            for d, (ratio, status) in report.items():
-                print(f"[transfer] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     else:                                   # explicit: periodic boundaries wrap derivatives too
         periodic = [d for d, key in ((y_d, "y_coord_boundary"), (x_d, "x_coord_boundary"))
                     if kwargs.get(key, "reflect") in ("periodic", "wrap")]
+        end_point = kwargs.get("end_point")
+        if end_point is None:
+            end_point, report = "keep", {}
+        else:
+            wind, report = reduce_to_period(wind, periodic, end_point)
+    if kwargs.get("verbose", False):
+        for d, (ratio, status) in report.items():
+            print(f"[transfer] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     wind = mark_periodic(wind.copy(), periodic)
     derivative_scheme = kwargs.get("horizontal_derivative", None) or "compact6"
     wind = mark_horizontal_derivative(wind, derivative_scheme)
@@ -1565,4 +1574,6 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     energy_transfer_rate = energy_transfer_rate.transpose(..., "scale")
 
     energy_transfer_rate.attrs["horizontal_derivative"] = derivative_scheme
+    energy_transfer_rate.attrs["periodic_axes"] = ",".join(sorted(periodic)) or "none"
+    energy_transfer_rate.attrs["periodic_end_point"] = end_point
     return energy_transfer_rate

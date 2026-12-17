@@ -122,6 +122,7 @@ The main options, as command-line flags (YAML keys under `compute:` use undersco
 | `--scales` | automatic | filter scales $\ell$ in metres (`scale_transfer`) |
 | `--horizontal-derivative` | `compact6` | sixth-order compact or second-order (`fd2`) differences |
 | `--periodic-axes` | `auto` | detected from the data; `x`, `x,y` or `none` override |
+| `--end-point` | `auto` | on periodic axes, drop the last point if it repeats the first; `drop` when it closes the period, `keep` when the grid holds one period |
 | `--transfer-form` | `conservative` | skew-symmetric advection, whose transfers sum to zero |
 | `--reference-divergence` | `anelastic` | `pseudo_incompressible` groups the reference-profile terms for gravity waves |
 | `--energy-split` | `helmholtz` | how `rke` and `dke` are formed |
