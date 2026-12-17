@@ -281,6 +281,7 @@ def _cmd_compute(args) -> None:
                 "divergence_correction": bool(getattr(cfg.compute, "divergence_correction",
                                                       False)),
                 "vertical_advection": bool(getattr(cfg.compute, "vertical_advection", False)),
+                "vertical_exchange": getattr(cfg.compute, "vertical_exchange", None) or "symmetric",
                 "increment_components": getattr(cfg.compute, "increment_components", None),
                 "periodic_axes": getattr(cfg.compute, "periodic_axes", None),
                 "horizontal_derivative": getattr(cfg.compute, "horizontal_derivative", None) or "compact6",
@@ -470,6 +471,10 @@ def main(argv: list[str] | None = None) -> None:
                    "scale_transfer: add the vertical exchange V_ell of vertical advection "
                    "(output energy_transfer_generalized; needs w).",
                    "scale_transfer: no vertical-advection term (default).")
+
+    p_compute.add_argument("--vertical-exchange", choices=["symmetric", "pointwise"],
+                           help="scale_transfer: form of V_ell, pair-symmetric (symmetric, "
+                                "default; zero for horizontally uniform w) or pointwise.")
 
     _add_bool_pair(p_compute, "perturbation", "perturbation",
                    "scale_transfer: remove the level-mean horizontal wind before computing "

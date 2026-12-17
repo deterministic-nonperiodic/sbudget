@@ -824,22 +824,34 @@ def _dilatational_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
     return 0.25 * c
 
 
-def _vertical_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
-                       names: list) -> np.ndarray:
-    """
-    Vertical exchange on one plane, with u over the components `names`:
+VERTICAL_EXCHANGE_FORMS = ("symmetric", "pointwise")
 
-        V_ℓ = ½ w (ū·∂z u - u·∂z ū)
+
+def _vertical_exchange(b: Dict[str, np.ndarray], bar: Dict[str, np.ndarray],
+                       names: list, form: str = "symmetric") -> np.ndarray:
+    """
+    Vertical exchange on one plane, with u over the components `names` (see
+    transfer_correction):
+
+        symmetric:  V_ℓ = ¼ [w (ū·∂z u - u·∂z ū) + u·(w ∂z u)‾ - ∂z u·(w u)‾]
+        pointwise:  V_ℓ = ½ w (ū·∂z u - u·∂z ū)
 
     b holds the unfiltered fields (components, "w_adv" and "dz<component>"), bar the filtered
-    ones under the same keys.
+    ones under the same keys and, for the symmetric form, "w*<component>" and
+    "w*dz<component>".
     """
-    return 0.5 * b["w_adv"] * sum(bar[v] * b[f"dz{v}"] - b[v] * bar[f"dz{v}"] for v in names)
+    w = b["w_adv"]
+    shear = sum(bar[v] * b[f"dz{v}"] - b[v] * bar[f"dz{v}"] for v in names)
+    if form == "pointwise":
+        return 0.5 * w * shear
+    pairs = sum(b[v] * bar[f"w*dz{v}"] - b[f"dz{v}"] * bar[f"w*{v}"] for v in names)
+    return 0.25 * (w * shear + pairs)
 
 
 def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.ndarray, p: float,
                           components: list, divergence: bool, vertical: bool,
-                          x_dim: str, y_dim: str, x_mode: str, y_mode: str):
+                          x_dim: str, y_dim: str, x_mode: str, y_mode: str,
+                          vertical_form: str = "symmetric"):
     """
     Lattice evaluation of the transfer correction X_ℓ = V_ℓ - C_ℓ by FFT filtering.
 
@@ -847,8 +859,8 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
     G is the lattice filter of D_ℓ (_filter_spectrum: same shifts and normalization). Each plane is
     padded with the boundary extension of D_ℓ (_Padding) and transformed once; every
     scale then needs one stacked inverse FFT. Unlike in _dell_fft_block the plane mean is kept:
-    C_ℓ and V_ℓ depend on it. Cost per plane and scale: up to 2 n + 4 inverse FFTs of the padded
-    plane (n = number of components).
+    C_ℓ and V_ℓ depend on it. Cost per plane and scale: up to 4 n + 4 inverse FFTs of the padded
+    plane (n = number of components; 2 n + 4 with the pointwise V_ℓ).
 
     Returns (accumulator (scale, ..., y, x) float64, work dims).
     """
@@ -872,6 +884,9 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
             filtered["|u|^2"] = sum(a[v] ** 2 for v in names)
         if vertical:
             filtered.update({k: a[k] for k in shear})
+            if vertical_form == "symmetric":
+                filtered.update({f"w*{v}": a["w_adv"] * a[v] for v in names})
+                filtered.update({f"w*dz{v}": a["w_adv"] * a[f"dz{v}"] for v in names})
         spectra = np.stack([_rfft2(f) for f in filtered.values()])
         keys = list(filtered)
         del a, filtered
@@ -883,7 +898,7 @@ def _correction_fft_block(field_chunk: xr.Dataset, lattice: Dict, scales: np.nda
             if divergence:
                 accumulator[(n,) + idx] -= _dilatational_exchange(b, bar, names)
             if vertical:
-                accumulator[(n,) + idx] += _vertical_exchange(b, bar, names)
+                accumulator[(n,) + idx] += _vertical_exchange(b, bar, names, vertical_form)
 
     return accumulator, work_dims
 
@@ -897,7 +912,8 @@ def _block_transfer_correction(
         components: list,
         divergence: bool,
         vertical: bool,
-        kernel_params: Dict | None = None
+        kernel_params: Dict | None = None,
+        vertical_form: str = "symmetric"
 ) -> xr.DataArray:
     """
     Transfer correction X_ℓ = V_ℓ - C_ℓ per Dask block (see transfer_correction).
@@ -917,6 +933,10 @@ def _block_transfer_correction(
         Velocity components of the increments in D_ℓ.
     divergence, vertical : bool
         Include the dilatational exchange C_ℓ and the vertical exchange V_ℓ.
+    kernel_params : dict, optional
+        Mollifier parameters ({"p": shape parameter}).
+    vertical_form : str
+        Form of V_ℓ, "symmetric" or "pointwise" (see transfer_correction).
     Returns
     -------
     xr.DataArray
@@ -932,7 +952,7 @@ def _block_transfer_correction(
 
     accumulator, work_dims = _correction_fft_block(field_chunk, increments_data["lattice"],
                                                    scales, p, components, divergence, vertical,
-                                                   x_dim, y_dim, x_mode, y_mode)
+                                                   x_dim, y_dim, x_mode, y_mode, vertical_form)
 
     template = field_chunk["u"]
     coords = {"scale": scales}
@@ -1118,6 +1138,7 @@ def transfer_correction(
         vertical: bool = False,
         name: str = "transfer_correction",
         p: float = 1,
+        vertical_form: str = "symmetric",
         verbose: bool = False
 ) -> xr.DataArray:
     """
@@ -1146,10 +1167,22 @@ def transfer_correction(
     The corrections are
 
         C_ℓ = ¼ δ (u·ū) + ¼ u·(δu)‾ - ¼ |u|² δ̄ - ¼ δ (|u|²)‾     (dilatational exchange)
-        V_ℓ = ½ w (ū·∂z u - u·∂z ū)                             (vertical exchange)
+        V_ℓ = ¼ ∫ d²r G_ℓ(r) δw [u·∂z u⁺ - u⁺·∂z u]             (vertical exchange)
+            = ¼ [w (ū·∂z u - u·∂z ū) + u·(w ∂z u)‾ - ∂z u·(w u)‾],
 
-    C_ℓ follows from the exact local identity -½ [ū·N_h + u·N̄_h] = -∇·J_ℓ - (D_ℓ - C_ℓ), J_ℓ the
-    Duchon-Robert spatial flux; V_ℓ is the part of ū·N_v that is not a vertical flux divergence.
+    with u⁺ = u(x + r) and δw = w(x + r) - w(x). C_ℓ follows from the exact local identity
+    -½ [ū·N_h + u·N̄_h] = -∇·J_ℓ - (D_ℓ - C_ℓ), J_ℓ the Duchon-Robert spatial flux, and V_ℓ from
+
+        -½ [ū·N_v + u·N̄_v] = -∂z Q_ℓ - V_ℓ,     Q_ℓ = ¼ [w u·ū + u·(w u)‾],
+
+    whose vertical flux Q_ℓ carries w averaged over each pair of points x, x + r. Written as
+    integrals over such pairs, D_ℓ, C_ℓ and V_ℓ take the same value at both points of every
+    pair, so the local balance -∇·J_ℓ - ∂z Q_ℓ - D*_ℓ separates exchange between scales from
+    transport between points. V_ℓ vanishes where w is horizontally uniform, which translates
+    the field vertically without changing its horizontal scales. vertical_form="pointwise" gives
+    instead V_ℓ = ½ w (ū·∂z u - u·∂z ū), the remainder of ū·N_v after ∂z(½ w u·ū): it has the
+    same horizontal mean on a periodic domain, but its local values include a horizontal
+    redistribution between points, which is nonzero even for uniform w.
     C_ℓ vanishes for δ = 0 and V_ℓ for w = 0; both vanish as ℓ → 0. Unlike D_ℓ, they depend on a
     uniform background velocity, as T(k) does. With components ("u", "v"), D*_ℓ is the
     counterpart of the HKE transfer Π_h; with ("u", "v", "w"), of the HKE plus VKE transfers
@@ -1179,6 +1212,8 @@ def transfer_correction(
         Name for the resulting variable.
     p : float
         Shape parameter of the mollifier (as for D_ℓ).
+    vertical_form : str
+        Form of the vertical exchange: "symmetric" (default) or "pointwise".
     verbose : bool, optional
         If True, print progress and summary info.
 
@@ -1189,6 +1224,9 @@ def transfer_correction(
     """
     if not (divergence or vertical):
         raise ValueError("transfer_correction: request at least one of divergence, vertical.")
+    if vertical_form not in VERTICAL_EXCHANGE_FORMS:
+        raise ValueError(f"vertical_form must be one of {VERTICAL_EXCHANGE_FORMS}; "
+                         f"got {vertical_form!r}.")
 
     if verbose:
         print(f"[scale-integral] Building parallel graph for '{name}' ...")
@@ -1202,7 +1240,7 @@ def transfer_correction(
             scales=length_scale.values,
             components=list(components),
             divergence=divergence, vertical=vertical,
-            kernel_params={"p": p},
+            kernel_params={"p": p}, vertical_form=vertical_form,
         ),
         # Build template: final output is (scale, ...)
         template=field["u"].expand_dims(scale=length_scale).rename(name),
@@ -1266,7 +1304,8 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
         Additional keyword arguments passed to scale_increments and scale_transfer functions.
         For the generalized transfer D*_ℓ (see transfer_correction): divergence_correction,
         vertical_advection, perturbation (bool), increment_components (default: u, v),
-        and optionally the fields divergence and dzu, dzv (dzw).
+        vertical_exchange ("symmetric", default, or "pointwise"), and optionally the fields
+        divergence and dzu, dzv (dzw).
     Returns
     -------
     xr.Dataset
@@ -1314,6 +1353,10 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
     # Optional correction D*_ℓ = D_ℓ - C_ℓ + V_ℓ (see transfer_correction)
     divergence_correction = bool(kwargs.get("divergence_correction", False))
     vertical_advection = bool(kwargs.get("vertical_advection", False))
+    vertical_form = kwargs.get("vertical_exchange", None) or "symmetric"
+    if vertical_form not in VERTICAL_EXCHANGE_FORMS:
+        raise ValueError(f"vertical_exchange must be one of {VERTICAL_EXCHANGE_FORMS}; "
+                         f"got {vertical_form!r}.")
     generalized = divergence_correction or vertical_advection
 
     # Perturbation frame: remove the level-mean horizontal wind (D_ℓ is unchanged; C_ℓ, V_ℓ and
@@ -1500,11 +1543,12 @@ def inter_scale_kinetic_energy_transfer(wind: xr.Dataset, **kwargs) -> xr.Datase
             divergence=divergence_correction,
             vertical=vertical_advection,
             p=kwargs.get("p", 1),
+            vertical_form=vertical_form,
             verbose=verbose
         ).assign_coords(**coord_dict)
 
         terms = (["- C_ell (dilatational exchange)"] if divergence_correction else []) \
-                + (["+ V_ell (vertical exchange)"] if vertical_advection else [])
+                + ([f"+ V_ell (vertical exchange, {vertical_form})"] if vertical_advection else [])
         generalized_rate = energy_transfer_rate["energy_transfer"] + correction
         generalized_rate.attrs.update({
             'units': "W / kg",
