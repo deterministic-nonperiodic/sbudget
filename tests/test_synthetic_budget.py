@@ -471,6 +471,181 @@ def test_scale_transfer_detects_periodic_axes():
     print("  repeated end column dropped and x wrapped; cut y reflected; explicit keywords win")
 
 
+def _quiet_edge_fields(seed=17, n=32, nz=9):
+    """Fields periodic on n points that nearly vanish at the x edges (envelope sin^2(pi i / n)),
+    as in a domain relaxed to a uniform state at its sides, with the budget's thermodynamics."""
+    u, v, w, th, dx = _random_3d_fields(seed=seed, n=n, nz=nz, w_amp=1.0)
+    env = xr.DataArray(np.sin(np.pi * np.arange(n) / n) ** 2, dims="x", coords={"x": u.x})
+    zf = u.z.values
+    theta = 250.0 * np.exp(0.02 ** 2 * zf / 9.81)[:, None, None] + th * env
+    pres = xr.ones_like(u) * (1e5 * np.exp(-zf / 7000.0))[:, None, None]
+    ds = xr.Dataset({"u": 10 * u * env + 40.0, "v": 10 * v * env, "w": w * env, "theta": theta,
+                     "pressure": pres, "density": pres / (287.0 * 240.0)})
+    return ds, dx
+
+
+def _close_period(ds, dx, dims=("x", "y"), seed=5):
+    """Append to each axis a closing point that is not an exact copy of the first: the first
+    point plus noise of half the RMS neighbour difference (a grid sampled on [a, a + L])."""
+    rng = np.random.default_rng(seed)
+    for d in dims:
+        first = ds.isel({d: [0]}).assign_coords({d: [float(ds[d][-1]) + dx]})
+        for k in ("u", "v", "w", "theta"):
+            step = float(np.sqrt((ds[k].diff(d) ** 2).mean()))
+            first[k] = first[k] + 0.5 * step * rng.standard_normal(first[k].shape)
+        ds = xr.concat([ds, first], d)
+    return ds
+
+
+def test_periodic_end_point_setting():
+    """end_point sets the points of a periodic axis that make up one period. Where the fields
+    nearly vanish at the edges, the seam test of end_point auto drops a distinct last point and
+    keeps a closing point that is not an exact copy; keep and drop give one period. Known answer:
+    on a periodic domain the spectral budget is invariant, and the local transfer equivariant,
+    under a shift by half a period, which moves the quiet edges into the interior."""
+    from types import SimpleNamespace
+    from budget.budget import compute_budget
+    from budget.config import ComputeConfig, apply_overrides
+    from budget.grid_utils import resolve_periodic_axes
+    n = 32
+    quiet, dx = _quiet_edge_fields(n=n)
+    shifted = quiet.roll(x=n // 2, roll_coords=False)
+    closed = _close_period(quiet, dx)
+
+    # the seam test fails both ways on quiet edges; keep and drop give one period
+    out, per, rep = resolve_periodic_axes(quiet, ["x", "y"])
+    assert out.sizes["x"] == n - 1 and "dropped" in rep["x"][1], rep
+    assert resolve_periodic_axes(shifted, ["x", "y"])[0].sizes["x"] == n
+    out, _, rep = resolve_periodic_axes(closed, ["x", "y"])
+    assert out.sizes["x"] == n + 1, rep
+    out, _, rep = resolve_periodic_axes(quiet, ["x", "y"], "keep")
+    assert dict(out.sizes)["x"] == n and dict(out.sizes)["y"] == n and "kept" in rep["x"][1]
+    out, _, rep = resolve_periodic_axes(closed, ["x", "y"], "drop")
+    assert out.sizes["x"] == n and out.sizes["y"] == n and "end_point drop" in rep["y"][1]
+    assert out.equals(quiet)
+    bounded, per, rep = resolve_periodic_axes(closed, ["y"], "drop")     # bounded x untouched
+    assert per == ["y"] and bounded.sizes["x"] == n + 1 and rep["x"][1] == "bounded"
+    try:
+        resolve_periodic_axes(quiet, ["x"], "trim")
+        raise AssertionError("an unknown end_point was accepted")
+    except ValueError:
+        pass
+
+    # spectral budget: one period, by keep, drop or a shift, gives the same budget
+    def budget(data, end_point):
+        cfg = SimpleNamespace(compute=SimpleNamespace(dx=dx, dy=dx, cumulative=True,
+                                                      periodic_axes=["x", "y"],
+                                                      end_point=end_point, rechunk_spatial=False))
+        return compute_budget(data, cfg)
+    keep, drop, ref = budget(quiet, "keep"), budget(closed, "drop"), budget(shifted, "auto")
+    assert keep.attrs["horizontal_grid_points"] == f"y={n},x={n}"
+    assert drop.attrs["horizontal_grid_points"] == f"y={n},x={n}"
+    assert drop.attrs["periodic_end_point"] == "drop"
+    for k in ("pi_nke", "pi_vke", "pi_ape"):
+        scale = float(np.abs(ref[k]).max())
+        err_keep = float(np.abs(keep[k] - ref[k]).max()) / scale
+        err_drop = float(np.abs(drop[k] - keep[k]).max()) / scale
+        print(f"  {k}: keep vs shifted {err_keep:.1e}, drop vs keep {err_drop:.1e}")
+        assert err_keep < 1e-12 and err_drop == 0.0, k
+
+    # local transfer: equivariant under the shift
+    kw = dict(scales=np.array([4 * dx]), allow_rechunk=False, divergence_correction=True,
+              periodic_axes=["x", "y"])
+    wind = ["u", "v", "w"]
+    t_keep = inter_scale_kinetic_energy_transfer(quiet[wind], end_point="keep", **kw)
+    t_drop = inter_scale_kinetic_energy_transfer(closed[wind], end_point="drop", **kw)
+    t_ref = inter_scale_kinetic_energy_transfer(shifted[wind], **kw)
+    assert t_keep.attrs["periodic_end_point"] == "keep" and t_keep.sizes["x"] == n
+    for k in ("energy_transfer", "energy_transfer_generalized"):
+        back = t_ref[k].roll(x=-(n // 2), roll_coords=False).values
+        scale = float(np.abs(back).max())
+        err = float(np.abs(t_keep[k].values - back).max()) / scale
+        print(f"  {k}: keep vs shifted back {err:.1e}")
+        assert err < 1e-12, k
+        assert np.array_equal(t_drop[k].values, t_keep[k].values), k
+
+    # configuration: YAML key and command-line flag
+    assert ComputeConfig(end_point="drop").end_point == "drop"
+    cfg = SimpleNamespace(compute=ComputeConfig())
+    apply_overrides(cfg, SimpleNamespace(end_point="keep"))
+    assert cfg.compute.end_point == "keep"
+
+    # explicit boundary keywords: data used as given unless end_point is given, which then
+    # applies to the axes they declare periodic
+    kw = dict(scales=np.array([4 * dx]), allow_rechunk=False, divergence_correction=True)
+    both = dict(x_coord_boundary="periodic", y_coord_boundary="periodic")
+    given = inter_scale_kinetic_energy_transfer(closed[wind], **kw, **both)
+    assert given.sizes["x"] == n + 1 and given.attrs["periodic_end_point"] == "keep"
+    dropped = inter_scale_kinetic_energy_transfer(closed[wind], end_point="drop", **kw, **both)
+    kept = inter_scale_kinetic_energy_transfer(quiet[wind], **kw, **both)
+    assert dropped.attrs["periodic_end_point"] == "drop"
+    for k in ("energy_transfer", "energy_transfer_generalized"):
+        assert np.array_equal(dropped[k].values, kept[k].values), k
+    y_only = inter_scale_kinetic_energy_transfer(closed[wind], end_point="drop", **kw,
+                                                 x_coord_boundary="reflect",
+                                                 y_coord_boundary="periodic")
+    assert y_only.sizes["x"] == n + 1 and y_only.sizes["y"] == n
+
+
+def test_cli_end_point_before_perturbation(tmp_path=None):
+    """budget compute in scale_transfer mode reduces the grid to one period before it removes the
+    level-mean wind and differentiates in z. With the perturbation frame and vertical advection,
+    end_point drop on a grid that closes the period leaves zero level means on the retained
+    points and gives the transfer of the one-period grid with end_point keep; removing the mean
+    before trimming would leave a level mean on the retained grid."""
+    import tempfile
+    from pathlib import Path
+    import yaml
+    from budget.client import main
+    from budget.config import load_config
+    from budget.io_utils import open_dataset
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    n = 32
+    quiet, dx = _quiet_edge_fields(n=n)
+    quiet["u"] = quiet["u"] + 10.0 * quiet.z / float(quiet.z[-1])       # sheared mean wind
+    closed = _close_period(quiet, dx)
+    levels = [float(quiet.z[k]) for k in (2, 4, 6)]
+
+    # the order of the reader before: level mean on the input grid, then the closing points cut
+    wind = closed[["u", "v"]]
+    late = (wind - wind.mean(("y", "x"))).isel(y=slice(0, -1), x=slice(0, -1))
+    residual = float(np.abs(late.mean(("y", "x")).to_array()).max())
+
+    outs = {}
+    for label, data, end_point in (("keep", quiet, "keep"), ("drop", closed, "drop")):
+        f = data[["u", "v", "w"]].expand_dims(time=[0.0]).rename(z="height")
+        for k in ("height", "y", "x"):
+            f[k].attrs["units"] = "m"
+        for k in ("u", "v", "w"):
+            f[k].attrs["units"] = "m s-1"
+        f.to_netcdf(tmp / f"{label}.nc")
+        config = {"input": {"path": str(tmp / f"{label}.nc"), "dims": ["height", "y", "x"]},
+                  "output": {"path": str(tmp / f"out_{label}.nc"), "store": "netcdf"},
+                  "compute": {"mode": "scale_transfer", "scales": [4 * dx], "levels": levels,
+                              "client": False, "divergence_correction": True,
+                              "vertical_advection": True, "perturbation": True,
+                              "periodic_axes": ["x", "y"], "end_point": end_point},
+                  "variables": {"u": "u", "v": "v", "w": "w"}}
+        with open(tmp / f"{label}.yaml", "w") as fh:
+            yaml.safe_dump(config, fh)
+        read = open_dataset(load_config(str(tmp / f"{label}.yaml")))
+        assert read.sizes["x"] == n and read.sizes["y"] == n, dict(read.sizes)
+        mean = float(np.abs(read[["u", "v"]].mean(("y", "x")).to_array()).max())
+        print(f"  {label}: largest retained level mean {mean:.1e} m/s")
+        assert mean < 1e-12, mean
+        main(["compute", str(tmp / f"{label}.yaml"), "--no-client"])
+        outs[label] = xr.open_dataset(tmp / f"out_{label}.nc")
+        assert outs[label].attrs["periodic_end_point"] == end_point
+        assert outs[label].sizes["x"] == n and outs[label].sizes["y"] == n
+    print(f"  mean removed before trimming: residual level mean {residual:.2f} m/s")
+    assert residual > 1e-2
+    for k in ("energy_transfer", "energy_transfer_generalized"):
+        a, b = outs["drop"][k].values, outs["keep"][k].values
+        err = float(np.abs(a - b).max() / np.abs(b).max())
+        print(f"  {k}: drop on the closed grid vs keep on one period {err:.1e}")
+        assert err < 1e-12, k
+
+
 def test_cross_spectrum_parseval_with_mean_and_no_detrend():
     """Sum over all modes of the cross spectrum equals the domain mean of the product, with a
     non-zero mean and detrending off (the mean was once restored at k = 0 a second time)."""
@@ -2999,6 +3174,8 @@ if __name__ == "__main__":
              test_errico_detrend,
              test_periodicity_detected_from_the_seam,
              test_scale_transfer_detects_periodic_axes,
+             test_periodic_end_point_setting,
+             test_cli_end_point_before_perturbation,
              test_generalized_transfer_production_derivative_convergence,
              test_filter_scales_preserved_and_support_validated,
              test_compact6_accuracy_boundaries_and_chunks,

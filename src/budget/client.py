@@ -12,6 +12,7 @@ import psutil
 from dask.distributed import Client, LocalCluster, get_client
 
 from .budget import compute_budget
+from .cf_coords import get_spatial_dims
 from .config import load_config, apply_overrides
 from .inter_scale_transfers import inter_scale_kinetic_energy_transfer
 from .io_utils import open_dataset, write_dataset
@@ -283,13 +284,24 @@ def _cmd_compute(args) -> None:
                 "vertical_advection": bool(getattr(cfg.compute, "vertical_advection", False)),
                 "vertical_exchange": getattr(cfg.compute, "vertical_exchange", None) or "symmetric",
                 "increment_components": getattr(cfg.compute, "increment_components", None),
-                "periodic_axes": getattr(cfg.compute, "periodic_axes", None),
                 "horizontal_derivative": getattr(cfg.compute, "horizontal_derivative", None) or "compact6",
                 # the reader has already removed the level mean (see io_utils.open_dataset)
                 "perturbation": False,
             }
+            end_point = getattr(cfg.compute, "end_point", None) or "auto"
+            resolved = ds.attrs.pop("sbudget_periodic_dims", None)
+            if resolved is None:            # periodic axes not resolved by the reader
+                kwargs.update(periodic_axes=getattr(cfg.compute, "periodic_axes", None),
+                              end_point=end_point)
+            else:                           # one period already, as the reader resolved it
+                y_dim, x_dim = get_spatial_dims(ds)
+                periodic = resolved.split(",") if resolved else []
+                kwargs.update(
+                    x_coord_boundary="periodic" if x_dim in periodic else "reflect",
+                    y_coord_boundary="periodic" if y_dim in periodic else "reflect")
             # Compute scale-transfers
             out = inter_scale_kinetic_energy_transfer(ds, **kwargs)
+            out.attrs["periodic_end_point"] = end_point
         else:
             raise ValueError(f"Unknown compute.mode='{cfg.compute.mode}'. "
                              f"Use 'spectral_budget' or 'scale_transfer'.")
@@ -394,6 +406,11 @@ def main(argv: list[str] | None = None) -> None:
                                 "points), 'x', 'x,y' or 'none'. Along them derivatives wrap "
                                 "around and spectra are not detrended; repeated end points are "
                                 "dropped (a global longitude always is periodic).")
+    p_compute.add_argument("--end-point", choices=["auto", "drop", "keep"],
+                           help="Points of a periodic axis that make up one period: 'auto' "
+                                "(default; the last point is dropped if the seam test finds that "
+                                "it repeats the first), 'drop' (the last point closes the period "
+                                "and is dropped) or 'keep' (no point is dropped).")
 
     p_compute.add_argument("--shape-parameter", type=float,
                            help="Shape parameter p for the mollifier filter. Default is 1.")

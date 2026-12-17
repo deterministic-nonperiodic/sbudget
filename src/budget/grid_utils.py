@@ -100,17 +100,29 @@ def seam_ratio(ds: xr.Dataset, dim: str, variables=("u", "v"), max_levels: int =
     return float(np.sqrt(seam / neighbour)) if neighbour > 0 else 0.0
 
 
-def resolve_periodic_axes(ds: xr.Dataset, axes=None):
-    """Periodic horizontal dimensions, and the dataset without repeated end points.
+END_POINT_CHOICES = ("auto", "drop", "keep")
+
+
+def resolve_periodic_axes(ds: xr.Dataset, axes=None, end_point: str = "auto"):
+    """Periodic horizontal dimensions, and the dataset reduced to one period along them.
 
     axes None or "auto" (default): an axis is periodic if its seam ratio (see seam_ratio) is at
     most SEAM_PERIODIC_MAX, or it is a global longitude; a list names them explicitly ([] or
-    "none": none but a global longitude). On a periodic axis whose seam ratio is below
-    SEAM_DUPLICATE_MAX the last point repeats the first and is dropped, so the FFT and the
-    wrap-around derivative see one period.
+    "none": none but a global longitude).
+
+    end_point sets which points of a periodic axis make up one period, so that the FFT and the
+    wrap-around derivative see it once:
+      "auto" (default): the last point is dropped if the seam ratio is below SEAM_DUPLICATE_MAX,
+          i.e. if it repeats the first point;
+      "drop": the last point is dropped on every periodic axis, for grids whose last point
+          closes the period (sampled on [a, a + L]); where the fields are nearly uniform near the
+          edges, the seam test cannot tell such a point from a distinct one;
+      "keep": no point is dropped, for grids sampled on [a, a + L).
+    Bounded axes are never trimmed.
 
     Returns (dataset, periodic dims, {dim: (seam ratio, status)}).
     """
+    end_point = _check_end_point(end_point)
     y_dim, x_dim = get_spatial_dims(ds)
     if isinstance(axes, str):
         axes = None if axes.lower() == "auto" else [] if axes.lower() == "none" else [axes]
@@ -122,14 +134,42 @@ def resolve_periodic_axes(ds: xr.Dataset, axes=None):
         periodic |= set(periodic_dims(ds, []))
     else:
         periodic = set(periodic_dims(ds, axes))
-    report = {}
+    ds, report = reduce_to_period(ds, periodic, end_point, ratios)
     for d in (y_dim, x_dim):
-        if d in periodic and ratios[d] < SEAM_DUPLICATE_MAX:
+        report.setdefault(d, (ratios[d], "bounded"))
+    return ds, sorted(periodic), {d: report[d] for d in (y_dim, x_dim)}
+
+
+def _check_end_point(end_point):
+    end_point = "auto" if end_point is None else str(end_point).lower()
+    if end_point not in END_POINT_CHOICES:
+        raise ValueError(f"end_point {end_point!r}: expected one of {END_POINT_CHOICES}")
+    return end_point
+
+
+def reduce_to_period(ds: xr.Dataset, dims, end_point: str = "auto", ratios=None):
+    """The dataset reduced to one period along the periodic dimensions ``dims``, by the rule of
+    ``end_point`` (see resolve_periodic_axes); ``ratios`` are seam ratios already computed.
+
+    Returns (dataset, {dim: (seam ratio, status)}) for the dimensions in ``dims``.
+    """
+    end_point = _check_end_point(end_point)
+    ratios = dict(ratios or {})
+    report = {}
+    for d in sorted(dims):
+        if d not in ratios:
+            ratios[d] = seam_ratio(ds, d)
+        if end_point == "drop":
+            ds = ds.isel({d: slice(0, -1)})
+            report[d] = (ratios[d], "periodic, end point dropped (end_point drop)")
+        elif end_point == "auto" and ratios[d] < SEAM_DUPLICATE_MAX:
             ds = ds.isel({d: slice(0, -1)})
             report[d] = (ratios[d], "periodic, repeated end point dropped")
+        elif end_point == "keep":
+            report[d] = (ratios[d], "periodic, end point kept (end_point keep)")
         else:
-            report[d] = (ratios[d], "periodic" if d in periodic else "bounded")
-    return ds, sorted(periodic), report
+            report[d] = (ratios[d], "periodic")
+    return ds, report
 
 
 def infer_boundary_conditions(x_coord: xr.DataArray, **kwargs) -> tuple[str, str]:

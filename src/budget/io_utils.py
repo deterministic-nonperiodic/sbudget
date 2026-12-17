@@ -15,6 +15,7 @@ from .cf_coords import _is_z, is_geographic_grid, _coord_is_meter, get_spatial_d
 from .cf_coords import convert_units, check_convert_units
 from .memory_manager import CacheManager
 from .numeric_tools import vertical_derivative, domain_mean
+from .grid_utils import resolve_periodic_axes
 
 _global_attrs = {'source': 'git@github.com:deterministic-nonperiodic/sbudget.git',
                  'institution': 'Leibniz Institute for Atmospheric Physics (IAP)',
@@ -242,6 +243,20 @@ def open_dataset(cfg, verbose=False) -> xr.Dataset:
     # spectral budget also keeps the native half-level w for the staggered vertical operators.
     ds = ensure_vertical_consistent(ds, target_name='z',
                                     keep_native_w=(mode == "spectral_budget"))
+
+    # scale_transfer: reduce the periodic axes to one period before the level mean and the
+    # vertical derivatives are taken, so that both refer to the analysed grid. The seam test sees
+    # the analysed levels; the resolved axes are passed on as explicit boundaries (client)
+    if mode == "scale_transfer":
+        probe = ds.sel(z=levels, method="nearest") if levels is not None else ds
+        probe, periodic, report = resolve_periodic_axes(
+            probe, getattr(cfg.compute, "periodic_axes", None),
+            getattr(cfg.compute, "end_point", None) or "auto")
+        y_dim, x_dim = get_spatial_dims(ds)
+        ds = ds.sel({y_dim: probe[y_dim], x_dim: probe[x_dim]})
+        ds.attrs["sbudget_periodic_dims"] = ",".join(periodic)
+        for d, (ratio, status) in report.items():
+            print(f"[transfer] {d}: {status} (seam/neighbour difference {ratio:.2f})")
 
     # Perturbation frame for scale_transfer: remove the level-mean horizontal wind first, so
     # that ∂z below is the derivative of the perturbation. The area mean (cos(lat)-weighted on

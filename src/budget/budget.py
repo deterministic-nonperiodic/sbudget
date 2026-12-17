@@ -904,8 +904,11 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
                                  rechunk_spatial=rechunk_spatial)
 
     # Periodic horizontal axes (detected from the data unless given): wrap-around derivatives,
-    # no taper and no detrending there; repeated end points dropped
-    ds, periodic, report = resolve_periodic_axes(ds, getattr(cfg.compute, "periodic_axes", None))
+    # no taper and no detrending there; each periodic axis reduced to one period
+    end_point = getattr(cfg.compute, "end_point", None) or "auto"
+    ds, periodic, report = resolve_periodic_axes(ds, getattr(cfg.compute, "periodic_axes", None),
+                                                 end_point)
+    grid_points = ",".join(f"{d}={ds.sizes[d]}" for d in report)
     for d, (ratio, status) in report.items():
         print(f"[budget] {d}: {status} (seam/neighbour difference {ratio:.2f})")
     ds = mark_periodic(ds.copy(), periodic)
@@ -1232,6 +1235,8 @@ def compute_budget(ds: xr.Dataset, cfg) -> xr.Dataset:
         "horizontal_derivative": derivative_scheme,
         "horizontal_derivative_boundary": "cyclic or explicit sixth-order ends" if derivative_scheme == "compact6" else "second-order",
         "periodic_axes": ",".join(sorted(periodic)) or "none",
+        "periodic_end_point": end_point,
+        "horizontal_grid_points": grid_points,
         "energy_spectra_extension": spectra_extension if treated else "none",
         "energy_spectra_treated_axes": ",".join(treated) or "none",
         "energy_split": energy_split,
